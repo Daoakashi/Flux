@@ -57,6 +57,10 @@ class Contexte:
         self.id = charge.id
         self.info = dict(charge.info)
 
+    def signaler(self):
+        """Prévient tout de suite les téléphones FluxLite qui suivent ce plugin (route …/attente). Flux 0.14.1+."""
+        self._g.signaler(self.id)
+
     @property
     def fen(self):
         return self._g.fen

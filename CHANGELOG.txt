@@ -1,3 +1,11 @@
+Beta Version 0.14.1 alpha
++ Ajouts
+  - Les plugins peuvent réveiller FluxLite tout de suite (attente longue /api/v1/plugins/<id>/attente) : le
+    téléphone apprend un changement d'alarme en moins d'une seconde, même appli fermée, sans interroger le PC
+    en boucle.
+  - Clavier d'armement 1.2.0 : FluxLite 1.6 joue les sons de l'alarme (délais d'entrée / de sortie, sirène) et
+    affiche une notification d'alarme. La durée de sirène restante est transmise au téléphone.
+
 Beta Version 0.14.0 alpha
 + Ajouts
   - FluxLite peut piloter les plugins : un plugin peut ouvrir ses propres routes dans le serveur FluxLite

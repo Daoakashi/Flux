@@ -26,6 +26,7 @@ import json
 import os
 import struct
 import sys
+import threading
 import time
 import traceback
 import zipfile
@@ -242,6 +243,8 @@ class Gestionnaire:
         self.plugins = {}     # id -> PluginCharge
         self.etat = self._lire_etat()
         self.rappels = []     # fonctions appelées quand la liste change (page Plugins)
+        self._signaux = {}    # id -> numéro de changement (attente longue de FluxLite)
+        self._signal = threading.Condition()
 
     # --- état ---------------------------------------------------------------------------------------------
     def _lire_etat(self):
@@ -460,6 +463,24 @@ class Gestionnaire:
             if e is None:
                 return None
         return e
+
+    # --- signaux pour FluxLite (attente longue, fil du serveur) ----------------------------------------
+    def signaler(self, ident):
+        """Un plugin annonce un changement d'état : les téléphones qui attendent sont réveillés tout de suite."""
+        with self._signal:
+            self._signaux[ident] = self._signaux.get(ident, 0) + 1
+            self._signal.notify_all()
+
+    def attendre_signal(self, ident, version, delai, arret=lambda: False):
+        """Attend (au plus « delai » s) un changement après « version ». Renvoie le numéro courant.
+        Appelée depuis le fil HTTP : n'accède qu'au compteur, jamais au plugin."""
+        fin = time.time() + max(0.0, min(50.0, delai))
+        with self._signal:
+            if version is None:
+                return self._signaux.get(ident, 0)
+            while self._signaux.get(ident, 0) == version and time.time() < fin and not arret():
+                self._signal.wait(min(1.0, fin - time.time()))
+            return self._signaux.get(ident, 0)
 
     def mobiles(self):
         """Plugins actifs qui ont une interface dans FluxLite (lisible depuis le fil du serveur)."""

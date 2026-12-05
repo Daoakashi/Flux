@@ -1826,6 +1826,17 @@ class _Gestionnaire(BaseHTTPRequestHandler):
             return self.erreur(404, "Aucun plugin sur ce PC.")
         if not self._droit_pilotage(c):
             return
+        if chemin == "attente" and methode == "GET":
+            # Attente longue dans le fil HTTP (sans bloquer l'interface) : réveillée par ctx.signaler() du plugin
+            if not any(x["id"] == ident for x in a.plugins.mobiles()):
+                return self.erreur(404, "Ce plugin n'est pas installé ou pas activé sur le PC Flux.")
+            try:
+                version = int(self.q["version"]) if "version" in self.q else None
+                delai = float(self.q.get("delai", 40))
+            except ValueError:
+                return self.erreur(400, "Paramètres invalides.")
+            v = a.plugins.attendre_signal(ident, version, delai, lambda: self.server.arret)
+            return self.json({"version": v})
         corps = self.corps() if methode == "POST" else {}
         compte = {"id": c["id"], "mail": c.get("mail", ""), "nom": f"{c.get('prenom', '')} {c.get('nom', '')}".strip(),
                   "cameras": list(a.cameras_autorisees(c)), "ip": self.ip}
