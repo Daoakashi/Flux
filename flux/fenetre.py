@@ -625,6 +625,8 @@ class FenetrePrincipale(QMainWindow):
         from .plugins import Gestionnaire
         from .page_plugins import PagePlugins
         self.plugins = Gestionnaire(self)
+        if getattr(self.page_mobile, "serveur", None) is not None:
+            self.page_mobile.serveur.plugins = self.plugins  # routes /api/v1/plugins/… de FluxLite
         self.page_plugins = PagePlugins(self)
         self.page_reglages = PageReglages(self)
         self.pages = {"cameras": self.page_cameras, "lecteur": self.page_lecteur, "personnes": self.page_personnes,

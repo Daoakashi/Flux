@@ -454,6 +454,7 @@ class PageFluxLite(QWidget):
             from .sources import dessiner
             self.serveur = ms.ServeurFluxLite(DOSSIER, self.cfg, self.fournisseur, self._rappel, dessiner,
                                               APP_VERSION, self.pilote)
+            self.serveur.plugins = getattr(self.fen, "plugins", None)
         except Exception as e:  # noqa: BLE001
             self.erreur_init = str(e)
             self.fen.log_systeme(f"FluxLite indisponible : {e}", "erreur")

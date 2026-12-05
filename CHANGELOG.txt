@@ -1,3 +1,12 @@
+Beta Version 0.14.0 alpha
++ Ajouts
+  - FluxLite peut piloter les plugins : un plugin peut ouvrir ses propres routes dans le serveur FluxLite
+    (/api/v1/plugins/<id>/…), réservées aux comptes qui ont le droit de pilotage. /info annonce les plugins actifs.
+  - Clavier d'armement 1.1.0 : l'alarme s'utilise depuis FluxLite 1.5 (état des secteurs en direct, armer /
+    désarmer avec son code personnel). Les mêmes codes, le même blocage après 5 codes faux et le même code de
+    contrainte que sur le clavier de Flux. Un compte ne voit que les secteurs de ses caméras autorisées.
+    Toute la configuration reste dans le plugin, sur le PC Flux.
+
 Beta Version 0.13.1 alpha
 * Divers
   - Nouvelle clé de signature DMS Security (mises à jour et plugins). Les PC en 0.13.0 reçoivent cette version

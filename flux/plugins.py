@@ -461,6 +461,23 @@ class Gestionnaire:
                 return None
         return e
 
+    def mobiles(self):
+        """Plugins actifs qui ont une interface dans FluxLite (lisible depuis le fil du serveur)."""
+        return [{"id": p.id, "nom": p.info.get("nom", p.id), "version": p.info.get("version", "")}
+                for p in list(self.plugins.values()) if p.objet is not None and hasattr(p.objet, "api_mobile")]
+
+    def api_mobile(self, ident, chemin, methode, corps, compte, requete=None):
+        """Demande de FluxLite pour un plugin (fil de l'interface). Renvoie (code HTTP, dict)."""
+        p = self.plugins.get(ident)
+        if p is None or p.objet is None or not hasattr(p.objet, "api_mobile"):
+            return 404, {"erreur": "Ce plugin n'est pas installé ou pas activé sur le PC Flux."}
+        try:
+            r = p.objet.api_mobile(chemin, methode, corps or {}, compte, requete or {})
+            return r if isinstance(r, tuple) else (200, r)
+        except Exception as e:  # noqa: BLE001
+            self._log(f"« {p.info['nom']} » : erreur sur une demande de FluxLite ({e})", "erreur")
+            return 500, {"erreur": "Erreur du plugin sur le PC Flux."}
+
     def pages(self):
         """[(id du plugin, titre, widget)] des plugins actifs."""
         sortie = []

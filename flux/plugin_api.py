@@ -9,6 +9,10 @@ Un plugin est un dossier avec plugin.json (id, nom, version, description, flux_m
         def pages(self): return [("Titre", widget)]   # onglets affichés dans Flux › Plugins
         def filtrer(self, e): return e          # chaque événement de Flux (modifier, ou None pour le supprimer)
         def arreter(self): ...                  # à la désactivation ou à la fermeture de Flux
+        def api_mobile(self, chemin, methode, corps, compte, requete):   # facultatif : interface dans FluxLite
+            return {"…": …}  ou  (code HTTP, {"erreur": "…"})
+            # GET/POST /api/v1/plugins/<id>/<chemin>, comptes avec droit de pilotage ; compte = {id, mail, nom,
+            # cameras (autorisées), ip}. Appelée dans le fil de l'interface de Flux.
 
 Le contexte (self.ctx) donne accès à Flux sans toucher à ses détails internes :
     ctx.cameras()                       noms des caméras

@@ -1060,6 +1060,7 @@ class ServeurFluxLite:
                  pilote=None):
         self.dossier = dossier
         self.pilote = pilote or PiloteVide()
+        self.plugins = None        # gestionnaire des plugins de Flux (routes /api/v1/plugins/…)
         self.reglages = reglages
         self.fournisseur = fournisseur or FournisseurVide()
         self.rappel = rappel or (lambda texte, niveau="info": None)
@@ -1610,6 +1611,8 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                     return self.pilotage(compte)
                 if methode == "POST":
                     return self.piloter(compte)
+            if len(p) >= 6 and p[3] == "plugins" and methode in ("GET", "POST"):
+                return self.plugin(compte, p[4], "/".join(p[5:]), methode)
             return self.erreur(404, "Adresse inconnue.")
         except ErreurServeur as e:
             self.erreur(400, str(e))
@@ -1623,7 +1626,8 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         a = self.appli
         self.json({"application": "Flux", "nom": a.nom, "api": VERSION_API, "version_flux": a.version_flux,
                    "fonctions": ["pilotage", "pilotage_cameras", "niveau", "delais", "relais", "web",
-                                "multi_serveurs"],
+                                "multi_serveurs", "plugins"],
+                   "plugins": a.plugins.mobiles() if a.plugins is not None else [],
                    "inscription": bool(a.r("inscription", True)),
                    "validation_manuelle": bool(a.r("validation_manuelle", True)), "cgu_version": VERSION_CGU,
                    "responsable": (a.r("responsable", "") or "").strip(), "contact": (a.r("contact", "") or "").strip(),
@@ -1812,6 +1816,24 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         etat = self.appli.pilote.demander("regler", cle=cle, valeur=valeur, camera=camera, cameras=autorisees,
                                           auteur=f"{c['prenom']} {c['nom']}")
         self.json(etat)
+
+    # --- plugins (ex. clavier d'armement) ----------------------------------------------------------
+    def plugin(self, c, ident, chemin, methode):
+        """/api/v1/plugins/<id>/<chemin> : la demande est traitée par le plugin, dans le fil de l'interface de Flux.
+        Réservé aux comptes qui ont le droit de pilotage ; le plugin applique ensuite ses propres règles (codes…)."""
+        a = self.appli
+        if a.plugins is None:
+            return self.erreur(404, "Aucun plugin sur ce PC.")
+        if not self._droit_pilotage(c):
+            return
+        corps = self.corps() if methode == "POST" else {}
+        compte = {"id": c["id"], "mail": c.get("mail", ""), "nom": f"{c.get('prenom', '')} {c.get('nom', '')}".strip(),
+                  "cameras": list(a.cameras_autorisees(c)), "ip": self.ip}
+        code, rep = a.pilote.demander("executer", f=lambda: a.plugins.api_mobile(ident, chemin, methode, corps, compte,
+                                                                               dict(self.q)))
+        if code >= 400:
+            return self.erreur(code, rep.get("erreur", "Erreur du plugin."))
+        self.json(rep)
 
     def _jpeg(self, nom, largeur=None):
         a = self.appli
