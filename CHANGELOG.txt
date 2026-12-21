@@ -1,3 +1,36 @@
+Beta Version 0.15.0 alpha
++ Ajouts
+  - Mot de passe provisoire lisible : « K7QH-M3PX-W9TD », sans caractère ambigu (ni 0/O, ni 1/I/L). Majuscules,
+    espaces et tirets n'ont pas d'importance. Il est valable 72 h (réglable : Réglages › FluxLite), ne sert
+    qu'une fois et la date limite est affichée partout. À la première connexion, FluxLite et l'interface web
+    font choisir son propre mot de passe.
+  - Double authentification des comptes FluxLite, dans Compte › Double authentification : appli
+    d'authentification (Google Authenticator, Microsoft Authenticator…), clé du téléphone protégée par
+    l'empreinte (FluxLite), code par e-mail, et 10 codes de secours à usage unique. Obligatoire pour les
+    administrateurs par défaut (réglable : facultative, administrateurs, tout le monde).
+  - Mot de passe oublié : code à 6 chiffres envoyé par e-mail (si les mails sont réglés dans Flux), valable
+    15 minutes. Ne révèle pas si une adresse a un compte.
+  - « Se souvenir de moi » : sans la case, la session se ferme après 12 h.
+  - Administrateurs par PC Flux : un compte nommé administrateur gère depuis FluxLite les demandes de
+    connexion (accepter, refuser), suspend ou réactive les comptes, change leur entreprise et leur droit de
+    pilotage, crée des mots de passe provisoires, déconnecte et retire la double authentification. Il ne peut
+    pas modifier un autre administrateur. Chaque action est écrite dans le journal de Flux.
+  - Page FluxLite de Flux : rôle Administrateur, état du mot de passe provisoire et de la double
+    authentification dans la liste, bouton Copier, « Retirer la double authentification ».
+  - Interface web 2.2 : les mêmes fonctions (mot de passe provisoire, double authentification, mot de passe
+    oublié, se souvenir de moi).
++ Corrections
+  - Le mot de passe provisoire semblait « ne pas marcher » : il mélangeait des lettres et chiffres
+    ressemblants (l, I, 1, O, 0) et refusait un espace collé par erreur.
+  - Interface web : le texte des conditions d'utilisation s'affichait mal (« [object HTMLHeadingElement] »).
+  - Serveur FluxLite : une requête refusée dont le corps n'était pas lu pouvait perturber la requête suivante
+    sur la même connexion.
++ Sécurité
+  - Les secrets d'authentification sont chiffrés (AES-GCM) avec une clé propre à chaque PC ; les codes de
+    secours et les codes reçus par mail sont stockés sous forme d'empreinte. Un code d'appli ne sert qu'une
+    fois. Les anciennes versions de FluxLite reçoivent un message clair (« mettez FluxLite à jour ») pour un
+    compte protégé par la double authentification.
+
 Beta Version 0.14.1 alpha
 + Ajouts
   - Les plugins peuvent réveiller FluxLite tout de suite (attente longue /api/v1/plugins/<id>/attente) : le

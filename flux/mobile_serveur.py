@@ -40,7 +40,11 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION_API = 3  # 2 : pilotage à distance · 3 : caméras, niveau de scan et délais (Flux Remote)
+from . import securite_comptes as sc
+
+VERSION_API = 4  # 2 : pilotage à distance · 3 : caméras, niveau de scan et délais (Flux Remote)
+# 4 : mot de passe provisoire (à changer à la 1re connexion), double authentification, mot de passe oublié,
+#     administrateurs de PC Flux (gestion des comptes depuis FluxLite)
 VERSION_CGU = "2026-10"   # à changer quand les conditions d'utilisation de l'application changent
 PORT_DEFAUT = 47810
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # base32 de Crockford : pas de I, L, O, U (aucune confusion)
@@ -115,7 +119,14 @@ def hacher_mot_de_passe(mdp):
     return f"scrypt$14$8$1${base64.b64encode(sel).decode()}${base64.b64encode(h).decode()}"
 
 
+def hacher_provisoire(mdp):
+    """Empreinte d'un mot de passe provisoire : calculée sur la forme normalisée (recopie tolérante)."""
+    return sc.PREFIXE_PROVISOIRE + hacher_mot_de_passe(sc.normaliser_provisoire(mdp))
+
+
 def verifier_mot_de_passe(mdp, stocke):
+    if stocke.startswith(sc.PREFIXE_PROVISOIRE):
+        return verifier_mot_de_passe(sc.normaliser_provisoire(mdp), stocke[len(sc.PREFIXE_PROVISOIRE):])
     try:
         _, ln, r, p, sel, h = stocke.split("$")
         calcule = hashlib.scrypt(mdp.encode("utf-8"), salt=base64.b64decode(sel), n=2 ** int(ln), r=int(r),
@@ -126,6 +137,12 @@ def verifier_mot_de_passe(mdp, stocke):
 
 
 _HACHE_LEURRE = hacher_mot_de_passe(secrets.token_hex(8))  # même durée de calcul quand le compte n'existe pas
+
+
+def masquer_mail(mail):
+    """« anne.dupont@exemple.be » -> « an•••@exemple.be »"""
+    nom, _, domaine = mail.partition("@")
+    return f"{nom[:2]}•••@{domaine}"
 
 
 def mot_de_passe_valide(mdp):
@@ -366,7 +383,7 @@ def importer_comptes(comptes, donnees, remplacer=False):
     for c in donnees.get("comptes", []):
         mail = str(c.get("mail") or "").strip()
         h = str(c.get("hash") or "")
-        if not RE_MAIL.match(mail) or not h.startswith("scrypt$"):
+        if not RE_MAIL.match(mail) or not (h.startswith("scrypt$") or h.startswith(sc.PREFIXE_PROVISOIRE + "scrypt$")):
             ignores += 1
             continue
         eid = None
@@ -416,7 +433,25 @@ CREATE TABLE IF NOT EXISTS journal (
     prioritaire INTEGER NOT NULL DEFAULT 0, photo BLOB);
 CREATE INDEX IF NOT EXISTS journal_camera ON journal(camera, id);
 CREATE INDEX IF NOT EXISTS sessions_compte ON sessions(compte_id);
+CREATE TABLE IF NOT EXISTS cles_appareils (
+    id INTEGER PRIMARY KEY, compte_id INTEGER NOT NULL REFERENCES comptes(id) ON DELETE CASCADE,
+    nom TEXT NOT NULL, cle TEXT NOT NULL, empreinte TEXT NOT NULL, cree_le REAL NOT NULL, dernier_usage REAL);
+CREATE TABLE IF NOT EXISTS codes_mail (
+    id INTEGER PRIMARY KEY, compte_id INTEGER NOT NULL REFERENCES comptes(id) ON DELETE CASCADE,
+    nature TEXT NOT NULL, empreinte TEXT NOT NULL, cree_le REAL NOT NULL, expire_le REAL NOT NULL,
+    essais INTEGER NOT NULL DEFAULT 0);
 """
+# Colonnes ajoutées après Flux 0.8 (anciennes bases mises à niveau au démarrage)
+COLONNES_COMPTES = {
+    "pilotage": "INTEGER NOT NULL DEFAULT 0",
+    "role": "TEXT NOT NULL DEFAULT 'utilisateur'",     # utilisateur | admin (administrateur de ce PC Flux)
+    "provisoire_expire": "REAL",                       # mot de passe provisoire : valable jusqu'à
+    "totp": "TEXT",                                    # secret de l'appli d'authentification (chiffré)
+    "totp_pas": "INTEGER NOT NULL DEFAULT 0",          # dernier code accepté (pas de réutilisation)
+    "double_mail": "INTEGER NOT NULL DEFAULT 0",       # double authentification par code e-mail
+    "secours": "TEXT",                                 # empreintes des codes de secours (JSON)
+}
+ROLES = {"utilisateur": "Utilisateur", "admin": "Administrateur"}
 STATUTS = {"attente": "En attente", "actif": "Actif", "suspendu": "Suspendu"}
 
 
@@ -430,8 +465,9 @@ class Comptes:
             self._c.execute("PRAGMA foreign_keys=ON")
             self._c.executescript(SCHEMA_SQL)
             colonnes = {r[1] for r in self._c.execute("PRAGMA table_info(comptes)")}
-            if "pilotage" not in colonnes:  # base créée par Flux 0.8 : ajout du droit de pilotage
-                self._c.execute("ALTER TABLE comptes ADD COLUMN pilotage INTEGER NOT NULL DEFAULT 0")
+            for nom, definition in COLONNES_COMPTES.items():
+                if nom not in colonnes:
+                    self._c.execute(f"ALTER TABLE comptes ADD COLUMN {nom} {definition}")
             self._c.commit()
 
     def _x(self, sql, args=(), commit=True):
@@ -500,7 +536,9 @@ class Comptes:
     def comptes(self):
         return self._tous("SELECT c.id, c.mail, c.nom, c.prenom, c.societe, c.entreprise_id, c.statut, c.cree_le, "
                           "c.derniere_connexion, c.derniere_ip, c.appareil, c.version_app, c.cgu_version, c.cgu_le, "
-                          "c.pilotage, e.nom AS entreprise, (SELECT COUNT(*) FROM sessions s WHERE s.compte_id = c.id "
+                          "c.pilotage, c.role, c.provisoire_expire, c.totp IS NOT NULL AS totp, c.double_mail, "
+                          "(SELECT COUNT(*) FROM cles_appareils k WHERE k.compte_id = c.id) AS cles, "
+                          "e.nom AS entreprise, (SELECT COUNT(*) FROM sessions s WHERE s.compte_id = c.id "
                           "AND s.expire_le > ?) AS sessions "
                           "FROM comptes c LEFT JOIN entreprises e ON e.id = c.entreprise_id "
                           "ORDER BY c.statut = 'attente' DESC, c.nom COLLATE NOCASE, c.prenom COLLATE NOCASE",
@@ -514,20 +552,26 @@ class Comptes:
         return self._un("SELECT * FROM comptes WHERE mail = ?", (mail.strip(),))
 
     def creer_compte(self, mail, mdp, nom, prenom, societe="", statut="attente", entreprise_id=None, appareil="",
-                     version_app="", cgu_version=None, pilotage=False):
+                     version_app="", cgu_version=None, pilotage=False, provisoire_heures=None, role="utilisateur"):
+        """provisoire_heures : mot de passe provisoire (créé par un responsable), valable ce nombre d'heures et à
+        changer à la première connexion."""
+        h = hacher_provisoire(mdp) if provisoire_heures else hacher_mot_de_passe(mdp)
+        expire = time.time() + provisoire_heures * 3600 if provisoire_heures else None
         try:
             return self._x("INSERT INTO comptes (mail, nom, prenom, societe, entreprise_id, statut, hash, cree_le, "
-                           "appareil, version_app, cgu_version, cgu_le, pilotage) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           "appareil, version_app, cgu_version, cgu_le, pilotage, provisoire_expire, role) "
+                           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            (mail.strip()[:254], nom.strip()[:60], prenom.strip()[:60], societe.strip()[:80],
-                            entreprise_id, statut, hacher_mot_de_passe(mdp), time.time(), appareil[:120],
+                            entreprise_id, statut, h, time.time(), appareil[:120],
                             version_app[:40], cgu_version, time.time() if cgu_version else None,
-                            int(bool(pilotage)))).lastrowid
+                            int(bool(pilotage)), expire, role if role in ROLES else "utilisateur")).lastrowid
         except sqlite3.IntegrityError:
             raise ErreurServeur("un compte existe déjà avec cette adresse mail") from None
 
     def modifier_compte(self, cid, **champs):
         permis = {"nom", "prenom", "statut", "entreprise_id", "societe", "derniere_connexion", "derniere_ip",
-                  "appareil", "version_app", "cgu_version", "cgu_le", "pilotage"}
+                  "appareil", "version_app", "cgu_version", "cgu_le", "pilotage", "role", "totp", "totp_pas",
+                  "double_mail", "secours"}
         champs = {k: v for k, v in champs.items() if k in permis}
         if champs:
             self._x(f"UPDATE comptes SET {', '.join(k + ' = ?' for k in champs)} WHERE id = ?",
@@ -535,8 +579,57 @@ class Comptes:
         if champs.get("statut") == "suspendu":
             self.revoquer_sessions(cid)
 
-    def changer_mot_de_passe(self, cid, mdp):
-        self._x("UPDATE comptes SET hash = ? WHERE id = ?", (hacher_mot_de_passe(mdp), cid))
+    def changer_mot_de_passe(self, cid, mdp, provisoire_heures=None):
+        """Mot de passe choisi par la personne, ou provisoire (réinitialisation par un responsable)."""
+        if provisoire_heures:
+            self._x("UPDATE comptes SET hash = ?, provisoire_expire = ? WHERE id = ?",
+                    (hacher_provisoire(mdp), time.time() + provisoire_heures * 3600, cid))
+        else:
+            self._x("UPDATE comptes SET hash = ?, provisoire_expire = NULL WHERE id = ?",
+                    (hacher_mot_de_passe(mdp), cid))
+
+    def admins(self):
+        return self._tous("SELECT id, mail, nom, prenom FROM comptes WHERE role = 'admin' AND statut = 'actif'")
+
+    # --- double authentification ----------------------------------------------------
+    def cles_appareils(self, cid):
+        return self._tous("SELECT id, nom, cle, empreinte, cree_le, dernier_usage FROM cles_appareils "
+                          "WHERE compte_id = ? ORDER BY cree_le", (cid,))
+
+    def ajouter_cle(self, cid, nom, cle, empreinte):
+        return self._x("INSERT INTO cles_appareils (compte_id, nom, cle, empreinte, cree_le) VALUES (?,?,?,?,?)",
+                       (cid, nom[:60], cle, empreinte, time.time())).lastrowid
+
+    def supprimer_cle(self, cid, kid):
+        return self._x("DELETE FROM cles_appareils WHERE id = ? AND compte_id = ?", (kid, cid)).rowcount
+
+    def cle_utilisee(self, kid):
+        self._x("UPDATE cles_appareils SET dernier_usage = ? WHERE id = ?", (time.time(), kid))
+
+    def enregistrer_code(self, cid, nature, empreinte, duree):
+        self._x("DELETE FROM codes_mail WHERE compte_id = ? AND nature = ?", (cid, nature), commit=False)
+        self._x("INSERT INTO codes_mail (compte_id, nature, empreinte, cree_le, expire_le) VALUES (?,?,?,?,?)",
+                (cid, nature, empreinte, time.time(), time.time() + duree))
+
+    def dernier_code(self, cid, nature):
+        return self._un("SELECT * FROM codes_mail WHERE compte_id = ? AND nature = ? ORDER BY id DESC LIMIT 1",
+                        (cid, nature))
+
+    def verifier_code(self, cid, nature, empreinte):
+        """Code e-mail : 5 essais maximum, usage unique."""
+        c = self._un("SELECT * FROM codes_mail WHERE compte_id = ? AND nature = ? AND expire_le > ? "
+                     "ORDER BY id DESC LIMIT 1", (cid, nature, time.time()))
+        if not c or c["essais"] >= 5:
+            return False
+        if hmac.compare_digest(c["empreinte"], empreinte):
+            self._x("DELETE FROM codes_mail WHERE compte_id = ? AND nature = ?", (cid, nature))
+            return True
+        self._x("UPDATE codes_mail SET essais = essais + 1 WHERE id = ?", (c["id"],))
+        return False
+
+    def retirer_deux_facteurs(self, cid):
+        self._x("DELETE FROM cles_appareils WHERE compte_id = ?", (cid,), commit=False)
+        self._x("UPDATE comptes SET totp = NULL, totp_pas = 0, double_mail = 0, secours = NULL WHERE id = ?", (cid,))
 
     def supprimer_compte(self, cid):
         self._x("DELETE FROM sessions WHERE compte_id = ?", (cid,), commit=False)
@@ -1080,12 +1173,25 @@ class ServeurFluxLite:
         self._flux_lock = threading.Lock()
         self.connectes = {}     # compte_id -> heure de la dernière requête
         self.relais = AgentRelais(self)
+        self.coffre = sc.Coffre(dossier)       # clé locale des secrets de double authentification
+        self.defis = sc.Defis()                # défis de la clé du téléphone
+        self.totp_en_attente = {}              # compte_id -> (secret, expiration) pendant l'activation
+        # envoyer_mail(destinataire, sujet, corps) : fourni par Flux ; mail_pret() : mails réglés dans Flux
+        self.envoyer_mail = None
+        self.mail_pret = lambda: True
         self._mdns = None
         self._extras = []           # serveurs des ports 443 et 80
         self.port_standard = False  # l'interface web répond aussi sur le port 443
         self.erreur_ports = ""
         self._file_journal = queue.Queue()
         threading.Thread(target=self._boucle_journal, daemon=True, name="fluxlite-journal").start()
+
+    def mail_dispo(self):
+        """Codes par e-mail possibles (mot de passe oublié, double authentification)."""
+        try:
+            return self.envoyer_mail is not None and bool(self.mail_pret())
+        except Exception:  # noqa: BLE001
+            return False
 
     # --- réglages --------------------------------------------------------------------
     def r(self, cle, defaut=None):
@@ -1442,6 +1548,7 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         self.json({"erreur": message, **extra}, code)
 
     def corps(self):
+        self._corps_lu = True
         n = int(self.headers.get("Content-Length") or 0)
         if n > TAILLE_CORPS_MAX:
             raise ErreurServeur("requête trop grande")
@@ -1509,17 +1616,41 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         return c, s
 
     # --- routage --------------------------------------------------------------------------
+    def _traiter(self, methode):
+        self._corps_lu = False
+        try:
+            self._router(methode)
+        finally:
+            self._vider_corps()
+
+    def _vider_corps(self):
+        """Corps envoyé mais pas lu par la route (déconnexion…) : on le lit quand même. Sinon, sur une connexion
+        gardée ouverte (OkHttp, URLSession), il serait pris pour le début de la requête suivante (erreur 501)."""
+        if self._corps_lu:
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > TAILLE_CORPS_MAX:
+            self.close_connection = True
+        elif n > 0:
+            try:
+                self.rfile.read(n)
+            except OSError:
+                self.close_connection = True
+
     def do_GET(self):
-        self._router("GET")
+        self._traiter("GET")
 
     def do_POST(self):
-        self._router("POST")
+        self._traiter("POST")
 
     def do_PATCH(self):
-        self._router("PATCH")
+        self._traiter("PATCH")
 
     def do_DELETE(self):
-        self._router("DELETE")
+        self._traiter("DELETE")
 
     def do_HEAD(self):
         self._router("HEAD")
@@ -1566,6 +1697,12 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                 return self.inscription()
             if methode == "POST" and route == "connexion":
                 return self.connexion()
+            if methode == "POST" and route == "connexion/code":
+                return self.code_connexion()
+            if methode == "POST" and route == "mot_de_passe_oublie":
+                return self.mot_de_passe_oublie()
+            if methode == "POST" and route == "mot_de_passe_oublie/valider":
+                return self.mot_de_passe_oublie_valider()
             compte, session = self.compte_connecte()
             if compte is None:
                 return
@@ -1588,6 +1725,11 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                 else:
                     self.appli.comptes.revoquer_session(int(d.get("id", 0)), compte["id"])
                 return self.json(self._profil(compte, session))
+            if route.startswith("compte/securite") or route.startswith("compte/totp") or \
+                    route.startswith("compte/cles") or route in ("compte/double_mail", "compte/codes_secours"):
+                return self.securite(compte, session, route, methode)
+            if p[3:4] == ["admin"]:
+                return self.admin(compte, p[4:], methode)
             if route == "compte/export" and methode == "GET":
                 return self.exporter(compte)
             if route == "cameras" and methode == "GET":
@@ -1626,7 +1768,9 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         a = self.appli
         self.json({"application": "Flux", "nom": a.nom, "api": VERSION_API, "version_flux": a.version_flux,
                    "fonctions": ["pilotage", "pilotage_cameras", "niveau", "delais", "relais", "web",
-                                "multi_serveurs", "plugins"],
+                                "multi_serveurs", "plugins", "provisoire", "deux_facteurs", "mot_de_passe_oublie",
+                                "admin"],
+                   "mot_de_passe_oublie": a.mail_dispo(),
                    "plugins": a.plugins.mobiles() if a.plugins is not None else [],
                    "inscription": bool(a.r("inscription", True)),
                    "validation_manuelle": bool(a.r("validation_manuelle", True)), "cgu_version": VERSION_CGU,
@@ -1676,7 +1820,138 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                    "message": "Compte créé." if statut == "actif" else
                    "Compte créé. Il sera utilisable dès que votre responsable l'aura validé sur le PC Flux."}, 201)
 
+    # --- connexion (API 4 : mot de passe provisoire, double authentification) -------------------------------
+    def _methodes_2fa(self, c):
+        m = []
+        if c.get("totp"):
+            m.append("totp")
+        if self.appli.comptes.cles_appareils(c["id"]):
+            m.append("cle")
+        if c.get("double_mail") and self.appli.mail_dispo():
+            m.append("mail")
+        if m and c.get("secours"):
+            m.append("secours")
+        return m
+
+    def _preuve_2fa(self, c, preuve, mail):
+        """Vérifie la deuxième preuve d'identité. Renvoie un message d'erreur, ou None si elle est valable."""
+        a = self.appli
+        methode = str(preuve.get("methode", ""))
+        code = str(preuve.get("code", ""))
+        if methode == "totp" and c.get("totp"):
+            secret = a.coffre.dechiffrer(c["totp"], f"totp:{c['id']}")
+            pas = sc.verifier_totp(secret, code, c.get("totp_pas") or 0) if secret else 0
+            if pas:
+                a.comptes.modifier_compte(c["id"], totp_pas=pas)
+                return None
+            return "Code de l'appli d'authentification incorrect (vérifiez l'heure du téléphone)."
+        if methode == "secours" and c.get("secours"):
+            restants = json.loads(c["secours"])
+            e = a.coffre.empreinte(code)
+            trouve = next((x for x in restants if hmac.compare_digest(x, e)), None)
+            if trouve:
+                restants.remove(trouve)
+                a.comptes.modifier_compte(c["id"], secours=json.dumps(restants))
+                a.rappel(f"{c['prenom']} {c['nom']} s'est connecté avec un code de secours "
+                         f"(il en reste {len(restants)}).", "info")
+                return None
+            return "Code de secours incorrect ou déjà utilisé."
+        if methode == "mail" and c.get("double_mail"):
+            if a.comptes.verifier_code(c["id"], "connexion", a.coffre.empreinte(code)):
+                return None
+            return "Code reçu par e-mail incorrect ou expiré."
+        if methode == "cle":
+            cles = {k["id"]: k for k in a.comptes.cles_appareils(c["id"])}
+            k = cles.get(int(preuve.get("cle_id") or 0))
+            defi = str(preuve.get("defi", ""))
+            if k and a.defis.consommer(defi, c["id"], "cle") and sc.verifier_signature(
+                    k["cle"], f"fluxlite-connexion:{defi}:{mail}".encode(), str(preuve.get("signature", ""))):
+                a.comptes.cle_utilisee(k["id"])
+                return None
+            return "La clé de ce téléphone n'a pas été reconnue. Réessayez ou utilisez un autre moyen."
+        return "Moyen de vérification inconnu."
+
     def connexion(self):
+        a = self.appli
+        d = self.corps()
+        mail, mdp = str(d.get("mail", "")).strip().lower(), str(d.get("mot_de_passe", ""))
+        capacites = set(d.get("capacites") or []) if isinstance(d.get("capacites"), list) else set()
+        attente = a.bloque("ip:" + self.ip, "mail:" + mail)
+        if attente:
+            return self.erreur(429, f"Trop d'essais ratés. Réessayez dans {-(-attente // 60)} min.")
+        c = a.comptes.compte_par_mail(mail) if mail else None
+        if not verifier_mot_de_passe(mdp, c["hash"] if c else _HACHE_LEURRE) or not c:
+            a.echec("ip:" + self.ip, "mail:" + mail)
+            return self.erreur(401, "Adresse mail ou mot de passe incorrect.")
+        if c["statut"] == "attente":
+            a.reussite("ip:" + self.ip, "mail:" + mail)
+            return self.erreur(403, "Votre compte attend la validation de votre responsable.", statut="attente")
+        if c["statut"] == "suspendu":
+            a.reussite("ip:" + self.ip, "mail:" + mail)
+            return self.erreur(403, "Ce compte est suspendu. Contactez votre responsable.", statut="suspendu")
+        web = d.get("web") is True
+        if web and not a.r("web", True):
+            return self.erreur(403, "L'interface web est désactivée sur ce PC.")
+
+        # 1. Mot de passe provisoire : limité dans le temps, remplacé dès la première connexion
+        provisoire = c["hash"].startswith(sc.PREFIXE_PROVISOIRE)
+        if provisoire and c.get("provisoire_expire") and c["provisoire_expire"] < time.time():
+            return self.erreur(403, "Ce mot de passe provisoire a expiré. Demandez-en un nouveau à votre responsable "
+                                    "ou utilisez « Mot de passe oublié ».", statut="provisoire_expire")
+        nouveau = str(d.get("nouveau_mot_de_passe", ""))
+        if provisoire and "provisoire" in capacites and not nouveau:
+            return self.json({"etape": "nouveau_mot_de_passe", "expire_le": c.get("provisoire_expire"),
+                              "message": "Mot de passe provisoire accepté : choisissez votre mot de passe personnel."})
+
+        # 2. Double authentification
+        methodes = self._methodes_2fa(c)
+        preuve = d.get("deux_facteurs") if isinstance(d.get("deux_facteurs"), dict) else None
+        if methodes and not preuve:
+            if "deux_facteurs" not in capacites:
+                return self.erreur(403, "Ce compte est protégé par la double authentification : mettez à jour "
+                                        "FluxLite ou Flux Remote pour vous connecter.", statut="mise_a_jour")
+            rep = {"etape": "deux_facteurs", "methodes": methodes}
+            if "cle" in methodes:
+                rep["defi"] = a.defis.creer(c["id"], "cle")
+                rep["cles"] = [{"id": k["id"], "nom": k["nom"], "empreinte": k["empreinte"]}
+                               for k in a.comptes.cles_appareils(c["id"])]
+            if "mail" in methodes:
+                rep["mail_masque"] = masquer_mail(c["mail"])
+            return self.json(rep)
+        if methodes:
+            probleme = self._preuve_2fa(c, preuve, mail)
+            if probleme:
+                a.echec("ip:" + self.ip, "mail:" + mail)
+                return self.erreur(401, probleme, statut="deux_facteurs")
+
+        # 3. Nouveau mot de passe (après la double authentification : un mot de passe volé ne suffit pas)
+        if provisoire and nouveau:
+            probleme = mot_de_passe_valide(nouveau)
+            if probleme:
+                return self.erreur(400, probleme, statut="nouveau_mot_de_passe")
+            if verifier_mot_de_passe(nouveau, c["hash"]):
+                return self.erreur(400, "Choisissez un mot de passe différent du mot de passe provisoire.",
+                                   statut="nouveau_mot_de_passe")
+            a.comptes.changer_mot_de_passe(c["id"], nouveau)
+            a.comptes.revoquer_sessions(c["id"])
+            a.rappel(f"{c['prenom']} {c['nom']} a remplacé son mot de passe provisoire.", "info")
+
+        a.reussite("ip:" + self.ip, "mail:" + mail)
+        appareil = str(d.get("appareil", ""))[:120]
+        # « Se souvenir de moi » décoché : session courte (12 h) au lieu de la durée réglée dans Flux
+        rester = d.get("rester_connecte", True) is not False
+        jours = int(a.r("duree_session", 30)) if rester else 0.5
+        jeton = a.comptes.ouvrir_session(c["id"], jours, appareil, self.ip)
+        a.comptes.modifier_compte(c["id"], derniere_connexion=time.time(), derniere_ip=self.ip, appareil=appareil,
+                                  version_app=str(d.get("version_app", ""))[:40])
+        s = a.comptes.session(jeton)
+        profil = self._profil(a.comptes.compte(c["id"]), s)
+        if web:  # le navigateur garde le jeton dans un cookie HttpOnly, jamais visible par le code de la page
+            return self.json({"compte": profil}, entetes=self.entete_cookie(jeton, int(jours * 86400)))
+        self.json({"jeton": jeton, "compte": profil})
+
+    def code_connexion(self):
+        """Envoie le code de double authentification par e-mail (après vérification du mot de passe)."""
         a = self.appli
         d = self.corps()
         mail, mdp = str(d.get("mail", "")).strip().lower(), str(d.get("mot_de_passe", ""))
@@ -1687,35 +1962,292 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         if not verifier_mot_de_passe(mdp, c["hash"] if c else _HACHE_LEURRE) or not c:
             a.echec("ip:" + self.ip, "mail:" + mail)
             return self.erreur(401, "Adresse mail ou mot de passe incorrect.")
+        if not c.get("double_mail") or not a.mail_dispo():
+            return self.erreur(400, "Le code par e-mail n'est pas activé pour ce compte.")
+        return self._envoyer_code(c, "connexion", "Code de connexion FluxLite",
+                                  "Votre code de connexion à {nom} : {code}\n\nIl est valable 10 minutes. "
+                                  "Si vous n'avez pas essayé de vous connecter, changez votre mot de passe.", 600)
+
+    def _envoyer_code(self, c, nature, sujet, modele, duree):
+        a = self.appli
+        dernier = a.comptes.dernier_code(c["id"], nature)
+        if dernier and time.time() - dernier["cree_le"] < 60:
+            return self.json({"ok": True, "mail_masque": masquer_mail(c["mail"]),
+                              "message": "Un code vient d'être envoyé : patientez une minute avant d'en redemander."})
+        code = sc.code_mail()
+        a.comptes.enregistrer_code(c["id"], nature, a.coffre.empreinte(code), duree)
+        try:
+            a.envoyer_mail(c["mail"], sujet, modele.format(nom=a.nom, code=code))
+        except Exception:  # noqa: BLE001
+            return self.erreur(503, "Envoi du mail impossible pour le moment. Réessayez plus tard.")
+        return self.json({"ok": True, "mail_masque": masquer_mail(c["mail"]),
+                          "message": f"Code envoyé à {masquer_mail(c['mail'])}."})
+
+    # --- mot de passe oublié ---------------------------------------------------------------------
+    def mot_de_passe_oublie(self):
+        """Toujours la même réponse (on ne révèle pas si l'adresse a un compte)."""
+        a = self.appli
+        d = self.corps()
+        mail = str(d.get("mail", "")).strip().lower()
+        attente = a.bloque("oubli:" + self.ip)
+        if attente:
+            return self.erreur(429, f"Trop de demandes. Réessayez dans {-(-attente // 60)} min.")
+        a.echec("oubli:" + self.ip)   # 5 demandes par quart d'heure et par adresse IP
+        if not a.mail_dispo():
+            return self.json({"ok": True, "envoi": False,
+                              "message": "Ce PC Flux ne peut pas envoyer d'e-mail. Demandez un mot de passe "
+                                         "provisoire à votre responsable (page FluxLite de Flux)."})
+        c = a.comptes.compte_par_mail(mail) if RE_MAIL.match(mail) else None
+        if c and c["statut"] == "actif":
+            dernier = a.comptes.dernier_code(c["id"], "oubli")
+            if not dernier or time.time() - dernier["cree_le"] >= 60:
+                code = sc.code_mail()
+                a.comptes.enregistrer_code(c["id"], "oubli", a.coffre.empreinte(code), 900)
+                try:
+                    a.envoyer_mail(c["mail"], "Nouveau mot de passe FluxLite",
+                                   f"Votre code pour choisir un nouveau mot de passe sur {a.nom} : {code}\n\n"
+                                   "Il est valable 15 minutes. Si vous n'avez rien demandé, ignorez ce message : "
+                                   "votre mot de passe actuel reste valable.")
+                except Exception:  # noqa: BLE001
+                    pass
+                a.rappel(f"{c['prenom']} {c['nom']} a demandé un nouveau mot de passe (code envoyé par e-mail).",
+                         "info")
+        return self.json({"ok": True, "envoi": True,
+                          "message": "Si cette adresse a un compte actif, un code vient d'y être envoyé "
+                                     "(valable 15 minutes)."})
+
+    def mot_de_passe_oublie_valider(self):
+        a = self.appli
+        d = self.corps()
+        mail = str(d.get("mail", "")).strip().lower()
+        attente = a.bloque("ip:" + self.ip, "mail:" + mail)
+        if attente:
+            return self.erreur(429, f"Trop d'essais ratés. Réessayez dans {-(-attente // 60)} min.")
+        c = a.comptes.compte_par_mail(mail) if mail else None
+        if not c or c["statut"] != "actif" or not a.comptes.verifier_code(c["id"], "oubli",
+                                                                          a.coffre.empreinte(str(d.get("code", "")))):
+            a.echec("ip:" + self.ip, "mail:" + mail)
+            return self.erreur(400, "Code incorrect ou expiré.")
+        nouveau = str(d.get("nouveau", ""))
+        probleme = mot_de_passe_valide(nouveau)
+        if probleme:
+            return self.erreur(400, probleme)
+        a.comptes.changer_mot_de_passe(c["id"], nouveau)
+        a.comptes.revoquer_sessions(c["id"])
         a.reussite("ip:" + self.ip, "mail:" + mail)
-        if c["statut"] == "attente":
-            return self.erreur(403, "Votre compte attend la validation de votre responsable.", statut="attente")
-        if c["statut"] == "suspendu":
-            return self.erreur(403, "Ce compte est suspendu. Contactez votre responsable.", statut="suspendu")
-        web = d.get("web") is True
-        if web and not a.r("web", True):
-            return self.erreur(403, "L'interface web est désactivée sur ce PC.")
-        appareil = str(d.get("appareil", ""))[:120]
-        jours = int(a.r("duree_session", 30))
-        jeton = a.comptes.ouvrir_session(c["id"], jours, appareil, self.ip)
-        a.comptes.modifier_compte(c["id"], derniere_connexion=time.time(), derniere_ip=self.ip, appareil=appareil,
-                                  version_app=str(d.get("version_app", ""))[:40])
-        s = a.comptes.session(jeton)
-        profil = self._profil(a.comptes.compte(c["id"]), s)
-        if web:  # le navigateur garde le jeton dans un cookie HttpOnly, jamais visible par le code de la page
-            return self.json({"compte": profil}, entetes=self.entete_cookie(jeton, jours * 86400))
-        self.json({"jeton": jeton, "compte": profil})
+        a.rappel(f"{c['prenom']} {c['nom']} a choisi un nouveau mot de passe (mot de passe oublié).", "info")
+        self.json({"ok": True, "message": "Mot de passe changé : connectez-vous avec le nouveau. "
+                                          "Vos appareils ont été déconnectés."})
 
     # --- compte ------------------------------------------------------------------------------
     def _profil(self, c, session):
         a = self.appli
         e = a.comptes.entreprise(c["entreprise_id"]) if c.get("entreprise_id") else None
         sessions = [{**s, "courante": s["id"] == session["id"]} for s in a.comptes.sessions(c["id"])]
+        admin = c.get("role") == "admin"
+        methodes = [m for m in self._methodes_2fa(c) if m != "secours"]
         return {"id": c["id"], "mail": c["mail"], "nom": c["nom"], "prenom": c["prenom"], "societe": c["societe"],
                 "entreprise": e["nom"] if e else None, "statut": c["statut"], "cree_le": c["cree_le"],
                 "derniere_connexion": c["derniere_connexion"], "cgu_version": c["cgu_version"],
                 "cgu_a_jour": c["cgu_version"] == VERSION_CGU, "sessions": sessions, "serveur": a.nom,
-                "pilotage": bool(c.get("pilotage"))}
+                "pilotage": bool(c.get("pilotage")), "role": c.get("role") or "utilisateur", "admin": admin,
+                # Ancienne appli connectée avec un mot de passe provisoire : à remplacer dans Compte
+                "changer_mot_de_passe": c["hash"].startswith(sc.PREFIXE_PROVISOIRE),
+                "provisoire_expire": c.get("provisoire_expire") if c["hash"].startswith(sc.PREFIXE_PROVISOIRE) else None,
+                "deux_facteurs": methodes,
+                "deux_facteurs_requis": self._deux_facteurs_requis(c) and not methodes,
+                "demandes_en_attente": len([x for x in a.comptes.comptes() if x["statut"] == "attente"])
+                if admin else 0}
+
+    def _deux_facteurs_requis(self, c):
+        politique = self.appli.r("double_auth", "facultative")
+        return politique == "tous" or (politique == "admins" and c.get("role") == "admin")
+
+    # --- sécurité du compte : double authentification ---------------------------------------------------
+    def _mot_de_passe_confirme(self, c, d):
+        """Les réglages de sécurité demandent le mot de passe actuel (téléphone prêté, session volée…)."""
+        a = self.appli
+        if a.bloque("mail:" + c["mail"].lower()):
+            self.erreur(429, "Trop d'essais ratés. Réessayez plus tard.")
+            return False
+        complet = a.comptes.compte_par_mail(c["mail"])
+        if not verifier_mot_de_passe(str(d.get("mot_de_passe", "")), complet["hash"]):
+            a.echec("mail:" + c["mail"].lower())
+            self.erreur(403, "Mot de passe incorrect.")
+            return False
+        return True
+
+    def _etat_securite(self, c):
+        a = self.appli
+        c = a.comptes.compte(c["id"])
+        secours = json.loads(c["secours"]) if c.get("secours") else []
+        return {"totp": bool(c.get("totp")), "mail": bool(c.get("double_mail")),
+                "mail_possible": a.mail_dispo(), "mail_masque": masquer_mail(c["mail"]),
+                "cles": [{"id": k["id"], "nom": k["nom"], "empreinte": k["empreinte"], "cree_le": k["cree_le"],
+                          "dernier_usage": k["dernier_usage"]} for k in a.comptes.cles_appareils(c["id"])],
+                "codes_secours": len(secours), "requis": self._deux_facteurs_requis(c),
+                "politique": a.r("double_auth", "facultative")}
+
+    def _nouveaux_codes_secours(self, c):
+        codes = sc.codes_secours()
+        self.appli.comptes.modifier_compte(c["id"], secours=json.dumps([self.appli.coffre.empreinte(x)
+                                                                        for x in codes]))
+        return codes
+
+    def securite(self, c, s, route, methode):
+        a = self.appli
+        if route == "compte/securite" and methode == "GET":
+            return self.json(self._etat_securite(c))
+        if methode != "POST":
+            return self.erreur(404, "Adresse inconnue.")
+        d = self.corps()
+        if route == "compte/totp/preparer":
+            secret = sc.secret_totp()
+            a.totp_en_attente[c["id"]] = (secret, time.time() + 600)
+            lien = sc.lien_totp(secret, c["mail"], f"FluxLite {a.nom}")
+            return self.json({"secret": secret, "secret_groupe": " ".join(secret[i:i + 4] for i in range(0, 32, 4)),
+                              "lien": lien, "qr_svg": sc.qr_svg(lien)})
+        if not self._mot_de_passe_confirme(c, d):
+            return
+        codes = None
+        if route == "compte/totp/activer":
+            secret, fin = a.totp_en_attente.get(c["id"], (None, 0))
+            if not secret or fin < time.time():
+                return self.erreur(400, "Recommencez l'activation (le secret a expiré).")
+            pas = sc.verifier_totp(secret, d.get("code"))
+            if not pas:
+                return self.erreur(400, "Code incorrect : vérifiez l'heure du téléphone et réessayez.")
+            a.totp_en_attente.pop(c["id"], None)
+            a.comptes.modifier_compte(c["id"], totp=a.coffre.chiffrer(secret, f"totp:{c['id']}"), totp_pas=pas)
+            message = "Appli d'authentification activée."
+        elif route == "compte/totp/desactiver":
+            a.comptes.modifier_compte(c["id"], totp=None, totp_pas=0)
+            message = "Appli d'authentification retirée."
+        elif route == "compte/cles":
+            empreinte = sc.cle_publique_valide(str(d.get("cle_publique", "")))
+            if not empreinte:
+                return self.erreur(400, "Clé de téléphone invalide.")
+            if len(a.comptes.cles_appareils(c["id"])) >= 5:
+                return self.erreur(400, "5 téléphones au maximum : retirez-en un d'abord.")
+            nom = str(d.get("nom", "")).strip() or "Téléphone"
+            a.comptes.ajouter_cle(c["id"], nom, str(d["cle_publique"]), empreinte)
+            message = f"Clé de « {nom[:60]} » enregistrée : ce téléphone confirmera vos connexions."
+        elif route == "compte/cles/supprimer":
+            if not a.comptes.supprimer_cle(c["id"], int(d.get("id", 0))):
+                return self.erreur(404, "Clé introuvable.")
+            message = "Clé retirée."
+        elif route == "compte/double_mail":
+            actif = bool(d.get("actif"))
+            if actif and not a.mail_dispo():
+                return self.erreur(400, "Ce PC Flux ne peut pas envoyer d'e-mail (réglages des mails de Flux).")
+            a.comptes.modifier_compte(c["id"], double_mail=int(actif))
+            message = "Code par e-mail activé." if actif else "Code par e-mail désactivé."
+        elif route == "compte/codes_secours":
+            codes = self._nouveaux_codes_secours(c)
+            message = "Nouveaux codes de secours : les anciens ne marchent plus."
+        else:
+            return self.erreur(404, "Adresse inconnue.")
+        etat = self._etat_securite(c)
+        # Premier moyen activé : codes de secours fournis d'office (téléphone perdu)
+        if codes is None and (etat["totp"] or etat["cles"] or etat["mail"]) and not etat["codes_secours"]:
+            codes = self._nouveaux_codes_secours(c)
+            etat = self._etat_securite(c)
+        if not (etat["totp"] or etat["cles"] or etat["mail"]):
+            a.comptes.modifier_compte(c["id"], secours=None)
+            etat = self._etat_securite(c)
+        a.rappel(f"{c['prenom']} {c['nom']} : {message[0].lower() + message[1:]}", "info")
+        self.json({**etat, "message": message, **({"codes_secours_nouveaux": codes} if codes else {})})
+
+    # --- administrateurs de ce PC Flux (depuis FluxLite) ---------------------------------------------------
+    def _compte_admin(self, x):
+        return {"id": x["id"], "mail": x["mail"], "nom": x["nom"], "prenom": x["prenom"], "societe": x["societe"],
+                "entreprise_id": x["entreprise_id"], "entreprise": x.get("entreprise"), "statut": x["statut"],
+                "role": x.get("role") or "utilisateur", "pilotage": bool(x.get("pilotage")),
+                "cree_le": x["cree_le"], "derniere_connexion": x["derniere_connexion"], "appareil": x["appareil"],
+                "sessions": x.get("sessions", 0),
+                "provisoire_expire": x.get("provisoire_expire"),
+                "deux_facteurs": bool(x.get("totp") or x.get("cles") or x.get("double_mail"))}
+
+    def admin(self, c, chemin, methode):
+        """/api/v1/admin… : réservé aux comptes « Administrateur » de ce PC Flux. Chaque action est notée dans
+        Flux. Le propriétaire du PC garde la main : il nomme et retire les administrateurs dans Flux."""
+        a = self.appli
+        if c.get("role") != "admin":
+            return self.erreur(403, "Réservé aux administrateurs de ce PC Flux.")
+        if self._deux_facteurs_requis(c) and not self._methodes_2fa(c):
+            return self.erreur(403, "Activez d'abord la double authentification (Compte › Sécurité).",
+                               statut="deux_facteurs_requis")
+        if methode == "GET" and not chemin:
+            comptes = [self._compte_admin(x) for x in a.comptes.comptes()]
+            return self.json({"serveur": a.nom, "comptes": comptes,
+                              "entreprises": [{"id": e["id"], "nom": e["nom"]} for e in a.comptes.entreprises()],
+                              "attente": len([x for x in comptes if x["statut"] == "attente"]),
+                              "provisoire_heures": int(a.r("provisoire_heures", 72))})
+        if methode != "POST" or len(chemin) != 2 or chemin[0] != "comptes":
+            return self.erreur(404, "Adresse inconnue.")
+        try:
+            cid = int(chemin[1])
+        except ValueError:
+            return self.erreur(404, "Compte introuvable.")
+        x = a.comptes.compte(cid)
+        if not x:
+            return self.erreur(404, "Compte introuvable.")
+        d = self.corps()
+        action = str(d.get("action", ""))
+        qui = f"{c['prenom']} {c['nom']} (administrateur, FluxLite)"
+        cible = f"{x['prenom']} {x['nom']} ({x['mail']})"
+        if cid == c["id"] and action in ("suspendre", "supprimer", "reinitialiser_2fa", "modifier"):
+            return self.erreur(400, "Vous ne pouvez pas faire cela sur votre propre compte.")
+        if x.get("role") == "admin" and cid != c["id"] and action in ("suspendre", "supprimer", "reinitialiser",
+                                                                         "reinitialiser_2fa"):
+            return self.erreur(403, "Un autre administrateur ne peut être modifié que dans Flux, sur le PC.")
+        rep = {}
+        if action == "valider":
+            champs = {"statut": "actif"}
+            if "entreprise_id" in d:
+                champs["entreprise_id"] = int(d["entreprise_id"]) if d["entreprise_id"] else None
+            a.comptes.modifier_compte(cid, **champs)
+            texte = f"{qui} a validé le compte de {cible}."
+        elif action == "refuser":
+            if x["statut"] != "attente":
+                return self.erreur(400, "Ce compte n'est pas en attente.")
+            a.comptes.supprimer_compte(cid)
+            texte = f"{qui} a refusé la demande de {cible}."
+        elif action in ("suspendre", "reactiver"):
+            a.comptes.modifier_compte(cid, statut="suspendu" if action == "suspendre" else "actif")
+            texte = f"{qui} a {'suspendu' if action == 'suspendre' else 'réactivé'} le compte de {cible}."
+        elif action == "modifier":
+            champs = {}
+            if "entreprise_id" in d:
+                champs["entreprise_id"] = int(d["entreprise_id"]) if d["entreprise_id"] else None
+            if "pilotage" in d:
+                champs["pilotage"] = int(bool(d["pilotage"]))
+            a.comptes.modifier_compte(cid, **champs)
+            texte = f"{qui} a modifié les droits de {cible}."
+        elif action == "reinitialiser":
+            heures = int(a.r("provisoire_heures", 72))
+            mdp = sc.mot_de_passe_provisoire()
+            a.comptes.changer_mot_de_passe(cid, mdp, provisoire_heures=heures)
+            a.comptes.revoquer_sessions(cid)
+            rep = {"mot_de_passe_provisoire": mdp, "expire_le": time.time() + heures * 3600}
+            texte = f"{qui} a créé un mot de passe provisoire pour {cible}."
+        elif action == "deconnecter":
+            a.comptes.revoquer_sessions(cid)
+            texte = f"{qui} a déconnecté tous les appareils de {cible}."
+        elif action == "reinitialiser_2fa":
+            a.comptes.retirer_deux_facteurs(cid)
+            a.comptes.revoquer_sessions(cid)
+            texte = f"{qui} a retiré la double authentification de {cible}."
+        elif action == "supprimer":
+            a.comptes.supprimer_compte(cid)
+            texte = f"{qui} a supprimé le compte de {cible}."
+        else:
+            return self.erreur(400, "Action inconnue.")
+        a.rappel(texte, "alerte_compte" if action in ("supprimer", "reinitialiser_2fa") else "info")
+        x = a.comptes.compte(cid)
+        liste = {y["id"]: y for y in a.comptes.comptes()}
+        self.json({"ok": True, "message": "C'est fait.",
+                   "compte": self._compte_admin(liste[cid]) if cid in liste else None, **rep})
 
     def modifier_profil(self, c, s):
         d = self.corps()

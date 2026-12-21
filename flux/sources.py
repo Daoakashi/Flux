@@ -129,14 +129,20 @@ class Mailer(threading.Thread):
         self.cfg = cfg
         self.log = log  # log(texte, niveau)
 
-    def envoyer(self, sujet, corps, pieces=None, au_succes=None):
-        self.file.put((sujet, corps, pieces or [], au_succes))
+    def envoyer(self, sujet, corps, pieces=None, au_succes=None, destinataire=None):
+        """destinataire : adresse précise (codes FluxLite) ; par défaut le destinataire des alertes."""
+        self.file.put((sujet, corps, pieces or [], au_succes, destinataire))
+
+    def pret(self):
+        """Mails réglés (serveur SMTP) : FluxLite peut envoyer des codes."""
+        m = self.cfg.section("mail")
+        return bool(m.get("serveur"))
 
     def run(self):
         while True:
-            sujet, corps, pieces, au_succes = self.file.get()
+            sujet, corps, pieces, au_succes, destinataire = self.file.get()
             try:
-                self._envoi(sujet, corps, pieces)
+                self._envoi(sujet, corps, pieces, destinataire)
             except Exception as e:  # noqa: BLE001
                 self.log(f"Échec d'envoi du mail : {e}", "erreur")
                 continue
@@ -144,14 +150,14 @@ class Mailer(threading.Thread):
                 au_succes()
             self.log(f"{PREFIXE_MAIL_OK} : {sujet}", "ok")
 
-    def _envoi(self, sujet, corps, pieces):
+    def _envoi(self, sujet, corps, pieces, destinataire=None):
         m = self.cfg.section("mail")
-        if not m["serveur"] or not m["destinataire"]:
+        if not m["serveur"] or not (destinataire or m["destinataire"]):
             raise ValueError("paramètres mail incomplets (serveur ou destinataire)")
         msg = EmailMessage()
         msg["Subject"] = sujet
         msg["From"] = m["expediteur"] or m["utilisateur"]
-        msg["To"] = m["destinataire"]
+        msg["To"] = destinataire or m["destinataire"]
         msg.set_content(corps)
         for nom, octets in pieces:
             if nom.lower().endswith(".mp4"):

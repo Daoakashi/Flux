@@ -11,7 +11,7 @@
  */
 "use strict";
 (() => {
-  const VERSION_WEB = "2.1";
+  const VERSION_WEB = "2.2";
   const API = "api/v1/";
   const NOMS_NIVEAUX = { alerte: "Alerte", action: "Action", video: "Vidéo" };
   const FEEDBACK_MAIL = "dms.security.list@gmail.com";
@@ -328,6 +328,8 @@
       inputmode: "email", autocapitalize: "none", spellcheck: false });
     const champMdp = el("input", { type: "password", id: "mdp", autocomplete: "current-password", required: true });
     const bouton = el("button", { class: "btn principal large", type: "submit", texte: "Se connecter" });
+    const souvenir = el("input", { type: "checkbox", id: "souvenir" });
+    try { souvenir.checked = localStorage.getItem("flux.souvenir") === "1"; } catch { /* stockage indisponible */ }
 
     async function envoyer(e) {
       e.preventDefault();
@@ -335,12 +337,13 @@
       bouton.replaceChildren(el("span", { class: "roue petite" }), " Connexion…");
       msg.hidden = true;
       try {
-        const d = await api("connexion", { methode: "POST", corps: { mail: champMail.value.trim(),
-          mot_de_passe: champMdp.value, web: true, appareil: appareil(), version_app: `Web ${VERSION_WEB}` } });
+        try { localStorage.setItem("flux.souvenir", souvenir.checked ? "1" : "0"); } catch { /* stockage indisponible */ }
+        const d = await connexionComplete({ mail: champMail.value.trim(), mot_de_passe: champMdp.value, web: true,
+          rester_connecte: souvenir.checked, appareil: appareil(), version_app: `Web ${VERSION_WEB}` });
         etat.compte = d.compte;
         entrer();
       } catch (err) {
-        msg.className = `msg ${err.donnees.statut === "attente" ? "info" : "erreur"}`;
+        msg.className = `msg ${["attente", "annule"].includes(err.donnees.statut) ? "info" : "erreur"}`;
         msg.textContent = err.message;
         msg.hidden = false;
         champMdp.value = "";
@@ -356,7 +359,13 @@
         msg,
         el("div", { class: "champ" }, el("label", { for: "mail", texte: "Adresse mail" }), champMail),
         el("div", { class: "champ" }, el("label", { for: "mdp", texte: "Mot de passe" }), champMdp),
+        el("label", { class: "case", style: "margin-top:-4px" }, souvenir,
+          "Se souvenir de moi sur cet appareil (sinon la session se ferme après 12 h)"),
         bouton,
+        info.mot_de_passe_oublie
+          ? el("div", { class: "lien-bas", style: "margin-top:10px" },
+            el("button", { type: "button", texte: "Mot de passe oublié ?", onclick: () => ecranOubli(champMail.value.trim()) }))
+          : el("div", { class: "lien-bas", style: "margin-top:10px", texte: "Mot de passe oublié : demandez à votre responsable un mot de passe provisoire." }),
         info.inscription
           ? el("div", { class: "lien-bas" }, "Pas encore de compte ? ",
             el("button", { type: "button", texte: "Créer un compte", onclick: () => ecranInscription() }))
@@ -365,6 +374,168 @@
         el("div", { class: "lien-bas", style: "margin-top:6px" },
           el("button", { type: "button", texte: "Feedback", onclick: feedback })))));
     (mail ? champMdp : champMail).focus();
+  }
+
+  // --- étapes après le mot de passe : mot de passe provisoire à remplacer, double authentification -------------
+  const CAPACITES = ["provisoire", "deux_facteurs"];
+
+  async function connexionComplete(corpsBase, { srv = null, sansJeton = false } = {}) {
+    let corps = { ...corpsBase, capacites: CAPACITES };
+    let erreur2fa = "";
+    let dernier = null;
+    for (;;) {
+      let d;
+      try {
+        d = await api("connexion", { methode: "POST", srv, sansJeton, corps });
+      } catch (err) {
+        // code de double authentification faux : on redemande sans tout recommencer
+        if (corps.deux_facteurs && dernier && err.code === 401) {
+          erreur2fa = err.message; delete corps.deux_facteurs; d = dernier;
+        } else throw err;
+      }
+      if (!d.etape) return d;
+      if (d.etape === "nouveau_mot_de_passe") {
+        const n = await demanderNouveauMdp(d);
+        if (n === null) throw new ErreurApi("Connexion annulée.", 0, { statut: "annule" });
+        corps = { ...corps, nouveau_mot_de_passe: n };
+      } else if (d.etape === "deux_facteurs") {
+        dernier = d;
+        const preuve = await demanderDeuxFacteurs(d, corps, { srv, sansJeton }, erreur2fa);
+        if (preuve === null) throw new ErreurApi("Connexion annulée.", 0, { statut: "annule" });
+        erreur2fa = "";
+        corps = { ...corps, deux_facteurs: preuve };
+      } else throw new ErreurApi("Réponse inattendue du serveur : mettez l'interface à jour.", 0, {});
+    }
+  }
+
+  function demanderNouveauMdp(d) {
+    return new Promise((resolve) => {
+      let valeur = null;
+      const msg = el("div", { class: "msg erreur", hidden: true });
+      const n1 = el("input", { type: "password", required: true, minlength: 10, autocomplete: "new-password" });
+      const n2 = el("input", { type: "password", required: true, minlength: 10, autocomplete: "new-password" });
+      const form = el("form", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:460px",
+        onsubmit: (e) => {
+          e.preventDefault();
+          if (n1.value !== n2.value) { msg.textContent = "Les deux mots de passe ne sont pas identiques."; msg.hidden = false; return; }
+          valeur = n1.value; fermer();
+        } },
+        el("h3", { texte: "Choisissez votre mot de passe" }),
+        el("p", { texte: `Vous vous êtes connecté avec un mot de passe provisoire${d.expire_le ? ` (valable jusqu'au ${date(d.expire_le)})` : ""}. Il ne sert qu'une fois : choisissez maintenant le vôtre.` }),
+        msg,
+        el("div", { class: "champ" }, el("label", { texte: "Nouveau mot de passe" }), n1),
+        el("div", { class: "champ" }, el("label", { texte: "Confirmer" }), n2,
+          el("div", { class: "aide", texte: "Au moins 10 caractères, avec au moins une lettre et un chiffre." })),
+        el("div", { class: "boutons" },
+          el("button", { class: "btn fantome", type: "button", texte: "Annuler", onclick: () => fermer() }),
+          el("button", { class: "btn principal", type: "submit", texte: "Continuer" })));
+      const fermer = fenetre(form, () => resolve(valeur));
+      n1.focus();
+    });
+  }
+
+  function demanderDeuxFacteurs(d, corps, { srv, sansJeton }, erreur = "") {
+    const methodes = d.methodes || [];
+    const noms = { totp: "Appli d'authentification", mail: "Code par e-mail", secours: "Code de secours" };
+    // la clé du téléphone ne marche que dans l'appli FluxLite : un navigateur propose les autres moyens
+    const dispo = ["totp", "mail", "secours"].filter((m) => methodes.includes(m));
+    return new Promise((resolve) => {
+      let valeur = null;
+      let methode = dispo[0] || "secours";
+      const msg = el("div", { class: `msg ${erreur ? "erreur" : "info"}`, hidden: !erreur, texte: erreur });
+      const champ = el("input", { autocomplete: "one-time-code", inputmode: "numeric", required: true, maxlength: 12,
+        autocapitalize: "characters", spellcheck: false, style: "font-size:20px;letter-spacing:3px;text-align:center" });
+      const aide = el("div", { class: "aide" });
+      const btnMail = el("button", { class: "btn petit", type: "button", texte: "M'envoyer un code", onclick: async () => {
+        btnMail.disabled = true;
+        try {
+          const r = await api("connexion/code", { methode: "POST", srv, sansJeton, corps: { mail: corps.mail, mot_de_passe: corps.mot_de_passe } });
+          msg.className = "msg ok"; msg.textContent = r.message || `Code envoyé à ${r.mail_masque}.`; msg.hidden = false;
+          champ.focus();
+        } catch (err) { msg.className = "msg erreur"; msg.textContent = err.message; msg.hidden = false; }
+        setTimeout(() => { btnMail.disabled = false; }, 60000);
+      } });
+      const onglets = el("div", { class: "boutons", style: "justify-content:flex-start;flex-wrap:wrap;margin-bottom:12px" });
+      function choisir(m) {
+        methode = m;
+        onglets.replaceChildren(...dispo.map((x) => el("button", { type: "button", class: `btn petit ${x === m ? "principal" : "fantome"}`,
+          texte: noms[x], onclick: () => choisir(x) })));
+        champ.value = "";
+        champ.inputMode = m === "secours" ? "text" : "numeric";
+        champ.placeholder = m === "secours" ? "XXXX-XXXX" : "123456";
+        aide.textContent = m === "totp" ? "Le code à 6 chiffres affiché par Google Authenticator, Microsoft Authenticator…"
+          : m === "mail" ? `Un code à 6 chiffres envoyé à ${d.mail_masque || "votre adresse"}, valable 10 minutes.`
+            : "Un des codes de secours reçus à l'activation. Chacun ne sert qu'une fois.";
+        btnMail.hidden = m !== "mail";
+        champ.focus();
+      }
+      const form = el("form", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:460px",
+        onsubmit: (e) => { e.preventDefault(); valeur = { methode, code: champ.value.trim() }; fermer(); } },
+        el("h3", { texte: "Double authentification" }),
+        el("p", { texte: methodes.includes("cle") && dispo.length < methodes.length
+          ? "Confirmez qu'il s'agit bien de vous. (La clé du téléphone ne fonctionne que dans l'appli FluxLite.)"
+          : "Confirmez qu'il s'agit bien de vous." }),
+        msg, onglets,
+        el("div", { class: "champ" }, champ, aide),
+        el("div", { class: "boutons", style: "justify-content:space-between" }, btnMail,
+          el("span", {}, el("button", { class: "btn fantome", type: "button", texte: "Annuler", onclick: () => fermer() }), " ",
+            el("button", { class: "btn principal", type: "submit", texte: "Vérifier" }))));
+      const fermer = fenetre(form, () => resolve(valeur));
+      choisir(methode);
+    });
+  }
+
+  // --- mot de passe oublié (code par e-mail, si les mails sont réglés sur le PC Flux) ---------------------------
+  function ecranOubli(mail = "") {
+    const msg = el("div", { class: "msg info", role: "alert", hidden: true });
+    const champMail = el("input", { type: "email", id: "o_mail", required: true, value: mail, autocomplete: "username", autocapitalize: "none" });
+    const etape2 = el("div", { hidden: true });
+    const champCode = el("input", { id: "o_code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6 });
+    const n1 = el("input", { id: "o_n1", type: "password", minlength: 10, autocomplete: "new-password" });
+    const n2 = el("input", { id: "o_n2", type: "password", minlength: 10, autocomplete: "new-password" });
+    const bouton = el("button", { class: "btn principal large", type: "submit", texte: "Recevoir un code" });
+    let envoye = false;
+    const montrer = (t, g = "erreur") => { msg.className = `msg ${g}`; msg.textContent = t; msg.hidden = !t; };
+
+    async function envoyer(e) {
+      e.preventDefault();
+      bouton.disabled = true;
+      try {
+        if (!envoye) {
+          const d = await api("mot_de_passe_oublie", { methode: "POST", corps: { mail: champMail.value.trim() } });
+          envoye = true;
+          champMail.readOnly = true;
+          etape2.hidden = false;
+          [champCode, n1, n2].forEach((x) => { x.required = true; });
+          bouton.textContent = "Changer le mot de passe";
+          montrer(d.message, "ok");
+          champCode.focus();
+        } else {
+          if (n1.value !== n2.value) { montrer("Les deux mots de passe ne sont pas identiques."); return; }
+          const d = await api("mot_de_passe_oublie/valider", { methode: "POST",
+            corps: { mail: champMail.value.trim(), code: champCode.value.trim(), nouveau: n1.value } });
+          ecranConnexion(d.message, "ok", champMail.value.trim());
+        }
+      } catch (err) { montrer(err.message); } finally { bouton.disabled = false; }
+    }
+
+    monter(el("div", { class: "ecran-connexion" },
+      el("form", { class: "boite", onsubmit: envoyer },
+        marque(etat.info.nom || "Flux", "Mot de passe oublié"),
+        el("p", { style: "margin:0 0 14px;color:var(--texte2);font-size:14px",
+          texte: "Indiquez l'adresse de votre compte : si elle existe, un code à 6 chiffres y est envoyé (valable 15 minutes)." }),
+        msg,
+        el("div", { class: "champ" }, el("label", { for: "o_mail", texte: "Adresse mail" }), champMail),
+        etape2,
+        bouton,
+        el("div", { class: "lien-bas" }, el("button", { type: "button", texte: "Retour à la connexion",
+          onclick: () => ecranConnexion("", "erreur", champMail.value.trim()) })))));
+    etape2.append(
+      el("div", { class: "champ" }, el("label", { for: "o_code", texte: "Code reçu par e-mail" }), champCode),
+      el("div", { class: "champ" }, el("label", { for: "o_n1", texte: "Nouveau mot de passe" }), n1),
+      el("div", { class: "champ" }, el("label", { for: "o_n2", texte: "Confirmer" }), n2,
+        el("div", { class: "aide", texte: "Au moins 10 caractères, avec au moins une lettre et un chiffre. Vos appareils seront déconnectés ; la double authentification reste active." })));
+    champMail.focus();
   }
 
   function texteCgu(i) {
@@ -386,7 +557,7 @@
     ];
   }
   function blocCgu(info = etat.info) {
-    return el("div", { class: "cgu", tabindex: "0" }, texteCgu(info).map(([t, p]) => [el("h4", { texte: t }), el("p", { texte: p })]));
+    return el("div", { class: "cgu", tabindex: "0" }, texteCgu(info).flatMap(([t, p]) => [el("h4", { texte: t }), el("p", { texte: p })]));
   }
 
   function ecranInscription() {
@@ -535,7 +706,11 @@
     if (!etat.compte.cgu_a_jour) return ecranNouvellesCgu();
     chargerServeurs();
     ecouterAlertes();
-    if (!location.hash) history.replaceState(null, "", "#/cameras");
+    const c = etat.compte;
+    if (c.deux_facteurs_requis && !(c.deux_facteurs || []).length) {
+      history.replaceState(null, "", "#/compte");
+      toast("Double authentification demandée", "Votre responsable l'exige : activez-la dans Compte › Double authentification.", "alerte");
+    } else if (!location.hash) history.replaceState(null, "", "#/cameras");
     router();
     // profils des autres serveurs (droit de pilotage, nom) en arrière-plan
     for (const s of etat.serveurs.filter((x) => !x.local && x.jeton)) {
@@ -1159,8 +1334,8 @@
         const srv = await verifier(url);
         if (!srv) return;
         lienCert.hidden = true;
-        const d = await api("connexion", { methode: "POST", srv, sansJeton: true, corps: { mail: champMail.value.trim(),
-          mot_de_passe: champMdp.value, appareil: appareil(), version_app: `Web ${VERSION_WEB}` } });
+        const d = await connexionComplete({ mail: champMail.value.trim(), mot_de_passe: champMdp.value,
+          appareil: appareil(), version_app: `Web ${VERSION_WEB}` }, { srv, sansJeton: true });
         const nouveau = existant || { id: url, local: false, url, cameras: [], affiche: true };
         Object.assign(nouveau, { nom: infoDistante.nom || url, jeton: d.jeton, compte: d.compte, erreur: "", en_ligne: true });
         if (!d.compte.cgu_a_jour) await api("compte", { methode: "PATCH", srv: nouveau, corps: { cgu_version: infoDistante.cgu_version } }).catch(() => {});
@@ -1211,6 +1386,105 @@
       el("div", { class: "boutons" },
         el("button", { class: "btn fantome", type: "button", texte: "Annuler", onclick: () => fermer() }), bouton)));
     (existant ? champMdp : champAdresse).focus();
+  }
+
+  // --- double authentification -------------------------------------------------------------------------------------
+  function panneauSecurite(zone) {
+    const p = el("div", { class: "panneau", id: "securite" }, el("h3", { texte: "Double authentification" }),
+      el("div", { class: "roue petite" }));
+    api("compte/securite").then((st) => remplirSecurite(p, st, zone)).catch((e) => p.append(el("div", { class: "msg erreur", texte: e.message })));
+    return p;
+  }
+
+  function montrerCodesSecours(codes) {
+    const texte = codes.join("\n");
+    const fermer = fenetre(el("div", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:440px" },
+      el("h3", { texte: "Vos codes de secours" }),
+      el("p", { texte: "Gardez-les en lieu sûr (imprimés, gestionnaire de mots de passe). Chacun permet de se connecter une fois si vous perdez votre téléphone. Ils ne seront plus affichés." }),
+      el("pre", { style: "font-size:17px;letter-spacing:2px;columns:2;background:var(--surface2);padding:14px;border-radius:10px;text-align:center", texte: texte }),
+      el("div", { class: "boutons" },
+        el("button", { class: "btn", type: "button", texte: "Copier", onclick: (e) => { navigator.clipboard?.writeText(texte); e.target.textContent = "Copié ✓"; } }),
+        el("a", { class: "btn", download: "codes-secours-flux.txt", href: `data:text/plain;charset=utf-8,${encodeURIComponent(texte)}`, texte: "Télécharger" }),
+        el("button", { class: "btn principal", type: "button", texte: "Je les ai notés", onclick: () => fermer() }))));
+  }
+
+  async function actionSecurite(route, corps, zone, { motDePasse = true, titre = "", texte = "" } = {}) {
+    let mdp = "";
+    if (motDePasse) {
+      mdp = await confirmer(titre || "Confirmez votre mot de passe", texte || "Pour modifier la sécurité du compte, saisissez votre mot de passe.", "Confirmer", { champMdp: true });
+      if (mdp === null) return null;
+    }
+    try {
+      const r = await api(route, { methode: "POST", corps: { ...corps, mot_de_passe: mdp } });
+      if (r.message) toast(r.message, "", "ok");
+      if (r.codes_secours_nouveaux) montrerCodesSecours(r.codes_secours_nouveaux);
+      etat.compte = await api("compte");
+      dessinerCompte(zone);
+      return r;
+    } catch (e) { toast(e.message, "", "erreur"); return null; }
+  }
+
+  async function activerTotp(zone) {
+    let prep;
+    try { prep = await api("compte/totp/preparer", { methode: "POST", corps: {} }); } catch (e) { return toast(e.message, "", "erreur"); }
+    const msg = el("div", { class: "msg erreur", hidden: true });
+    const code = el("input", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6, required: true, placeholder: "123456",
+      style: "font-size:20px;letter-spacing:3px;text-align:center" });
+    const mdp = el("input", { type: "password", required: true, autocomplete: "current-password" });
+    const form = el("form", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:480px", onsubmit: async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api("compte/totp/activer", { methode: "POST", corps: { code: code.value.trim(), mot_de_passe: mdp.value } });
+        fermer();
+        toast(r.message || "Appli d'authentification activée", "", "ok");
+        if (r.codes_secours_nouveaux) montrerCodesSecours(r.codes_secours_nouveaux);
+        etat.compte = await api("compte");
+        dessinerCompte(zone);
+      } catch (err) { msg.textContent = err.message; msg.hidden = false; }
+    } },
+      el("h3", { texte: "Appli d'authentification" }),
+      el("p", { texte: "1. Dans Google Authenticator, Microsoft Authenticator, 2FAS… ajoutez un compte en scannant ce QR code." }),
+      prep.qr_svg ? el("img", { alt: "QR code", width: 180, height: 180, style: "display:block;margin:0 auto 10px;border-radius:8px",
+        src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(prep.qr_svg)}` }) : null,
+      el("p", { style: "font-size:13px;color:var(--texte2)", texte: "Ou saisissez cette clé à la main :" }),
+      el("pre", { style: "text-align:center;font-size:15px;letter-spacing:1px;background:var(--surface2);padding:10px;border-radius:10px;user-select:all", texte: prep.secret_groupe }),
+      el("p", { texte: "2. Saisissez le code à 6 chiffres qu'elle affiche, et votre mot de passe." }),
+      msg,
+      el("div", { class: "ligne-champs" },
+        el("div", { class: "champ" }, el("label", { texte: "Code" }), code),
+        el("div", { class: "champ" }, el("label", { texte: "Mot de passe" }), mdp)),
+      el("div", { class: "boutons" },
+        el("button", { class: "btn fantome", type: "button", texte: "Annuler", onclick: () => fermer() }),
+        el("button", { class: "btn principal", type: "submit", texte: "Activer" })));
+    const fermer = fenetre(form);
+    code.focus();
+  }
+
+  function remplirSecurite(p, st, zone) {
+    const actif = st.totp || st.mail || st.cles.length > 0;
+    const ligne = (titre, sous, droite) => el("div", { class: "session" },
+      el("div", { class: "txt" }, el("b", { texte: titre }), el("span", { texte: sous })), droite);
+    const etatBadge = (on) => on ? el("span", { class: "badge", texte: "Activé" }) : null;
+    p.replaceChildren(...[el("h3", { texte: "Double authentification" }),
+      st.requis && !actif ? el("div", { class: "msg erreur", texte: "Votre responsable demande la double authentification pour ce compte : activez au moins un moyen ci-dessous." }) : null,
+      el("p", { style: "margin:0 0 6px;color:var(--texte2);font-size:14px",
+        texte: "En plus du mot de passe, un second élément que vous seul avez est demandé à chaque connexion. Le mot de passe seul ne suffit plus à entrer." }),
+      ligne("Appli d'authentification", st.totp ? "Google Authenticator, Microsoft Authenticator…" : "Code à 6 chiffres qui change toutes les 30 s",
+        st.totp ? el("span", {}, etatBadge(true), " ", el("button", { class: "btn petit fantome danger", type: "button", texte: "Retirer",
+          onclick: () => actionSecurite("compte/totp/desactiver", {}, zone, { titre: "Retirer l'appli d'authentification ?" }) }))
+          : el("button", { class: "btn petit", type: "button", texte: "Activer", onclick: () => activerTotp(zone) })),
+      ligne("Code par e-mail", st.mail_possible ? `Envoyé à ${st.mail_masque} à chaque connexion` : "Indisponible : les mails ne sont pas réglés sur ce PC Flux",
+        st.mail ? el("span", {}, etatBadge(true), " ", el("button", { class: "btn petit fantome danger", type: "button", texte: "Retirer",
+          onclick: () => actionSecurite("compte/double_mail", { actif: false }, zone) }))
+          : el("button", { class: "btn petit", type: "button", texte: "Activer", disabled: !st.mail_possible,
+            onclick: () => actionSecurite("compte/double_mail", { actif: true }, zone) })),
+      ligne("Clé du téléphone + empreinte", st.cles.length ? st.cles.map((k) => k.nom).join(", ") : "S'active depuis l'appli FluxLite (Compte › Sécurité)",
+        st.cles.length ? el("span", {}, ...st.cles.map((k) => el("button", { class: "btn petit fantome danger", type: "button", texte: `Retirer ${k.nom}`,
+          onclick: () => actionSecurite("compte/cles/supprimer", { id: k.id }, zone, { titre: `Retirer la clé « ${k.nom} » ?` }) }))) : null),
+      actif ? ligne("Codes de secours", `${st.codes_secours} code(s) restant(s), un par connexion si le téléphone est perdu`,
+        el("button", { class: "btn petit", type: "button", texte: "Nouveaux codes",
+          onclick: () => actionSecurite("compte/codes_secours", {}, zone, { titre: "Générer de nouveaux codes ?", texte: "Les anciens codes ne fonctionneront plus." }) })) : null]
+      .filter(Boolean));
   }
 
   function dessinerCompte(zone) {
@@ -1299,7 +1573,8 @@
             el("dt", { texte: "Pilotage" }), el("dd", { texte: c.pilotage ? "Autorisé" : "Non autorisé" }),
             el("dt", { texte: "Compte créé" }), el("dd", { texte: date(c.cree_le) }))),
         el("div", { class: "panneau" }, el("h3", { texte: "Mon profil" }), formProfil),
-        el("div", { class: "panneau" }, el("h3", { texte: "Mot de passe" }), formMdp)),
+        el("div", { class: "panneau" }, el("h3", { texte: "Mot de passe" }), formMdp),
+        panneauSecurite(zone)),
       el("div", {},
         el("div", { class: "panneau" }, el("h3", { texte: "Serveurs Flux" }),
           el("p", { style: "margin:0 0 6px;color:var(--texte2);font-size:14px",

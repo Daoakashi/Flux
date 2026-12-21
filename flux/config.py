@@ -399,7 +399,16 @@ SCHEMA = [
       "Recommandé. Désactivé : un compte dont la société correspond exactement à une entreprise est actif tout de "
       "suite ; les autres attendent votre validation."),
     R("fluxlite.duree_session", "fluxlite", "Rester connecté pendant", "int", 30,
-      "Ensuite, le téléphone redemande le mot de passe.", None, 1, 365, 1, " jours"),
+      "Ensuite, le téléphone redemande le mot de passe. Sans « Se souvenir de moi » : 12 heures.", None, 1, 365, 1,
+      " jours"),
+    R("fluxlite.provisoire_heures", "fluxlite", "Validité d'un mot de passe provisoire", "int", 72,
+      "Un mot de passe provisoire (création de compte, réinitialisation) ne sert qu'une fois : la personne en choisit "
+      "un nouveau à sa première connexion. Passé ce délai, il ne marche plus.", None, 1, 720, 1, " h"),
+    R("fluxlite.double_auth", "fluxlite", "Double authentification", "choix", "admins",
+      "Deuxième preuve d'identité en plus du mot de passe : appli d'authentification (Google Authenticator…), "
+      "clé du téléphone avec empreinte, ou code par e-mail. « Obligatoire » : FluxLite demande de l'activer.",
+      [("facultative", "Facultative"), ("admins", "Obligatoire pour les administrateurs"),
+       ("tous", "Obligatoire pour tous")]),
     R("fluxlite.responsable", "fluxlite", "Responsable du traitement (RGPD)", "texte", "",
       "Nom de la société qui exploite les caméras, affiché dans les conditions d'utilisation de l'application.",
       groupe="Données personnelles"),

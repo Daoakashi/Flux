@@ -7,8 +7,6 @@
 
 import os
 import queue
-import secrets
-import string
 import threading
 import time
 from datetime import datetime
@@ -21,6 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QVBoxLayout, QWidget)
 
 from . import mobile_serveur as ms
+from . import securite_comptes as sc
 from .config import RACINE
 
 RESEAU_LOCAL = {"fluxlite.nom_local", "developpeur.nom_reseau", "developpeur.domaine", "developpeur.duckdns_jeton",
@@ -44,11 +43,12 @@ def date_courte(t):
 
 
 def mot_de_passe_provisoire():
-    alphabet = string.ascii_letters + string.digits
-    while True:
-        m = "".join(secrets.choice(alphabet) for _ in range(12))
-        if any(c.isdigit() for c in m) and any(c.isalpha() for c in m):
-            return m
+    """« K7QH-M3PX-W9TD » : sans caractère ambigu, tolérant aux fautes de recopie (voir securite_comptes)."""
+    return sc.mot_de_passe_provisoire()
+
+
+def fin_provisoire(heures):
+    return datetime.fromtimestamp(time.time() + heures * 3600).strftime("%d/%m/%Y à %H:%M")
 
 
 # ---------------------------------------------------------------------------
@@ -260,8 +260,9 @@ class CodeQR(QWidget):
 class DialogueCompte(QDialog):
     """Création d'un compte par le responsable (sans passer par le téléphone)."""
 
-    def __init__(self, parent, entreprises):
+    def __init__(self, parent, entreprises, heures=72):
         super().__init__(parent)
+        self.heures = heures
         self.setWindowTitle("Nouveau compte FluxLite")
         self.setMinimumWidth(420)
         v = QVBoxLayout(self)
@@ -272,17 +273,34 @@ class DialogueCompte(QDialog):
         for e in entreprises:
             self.entreprise.addItem(e["nom"], e["id"])
         self.mdp = QLineEdit(mot_de_passe_provisoire())
+        self.mdp.setReadOnly(True)
+        self.mdp.setFont(QFont("monospace", 13))
+        b_copier = Bouton("Copier", "discret")
+        b_copier.clicked.connect(lambda: (QGuiApplication.clipboard().setText(self.mdp.text()),
+                                          b_copier.setText("Copié ✓")))
+        b_autre = Bouton("Autre", "discret")
+        b_autre.clicked.connect(lambda: (self.mdp.setText(mot_de_passe_provisoire()), b_copier.setText("Copier")))
+        ligne_mdp = QHBoxLayout()
+        ligne_mdp.addWidget(self.mdp, 1)
+        ligne_mdp.addWidget(b_copier)
+        ligne_mdp.addWidget(b_autre)
         self.pilotage = QCheckBox("Autoriser le pilotage à distance")
         self.pilotage.setToolTip(TEXTE_PILOTAGE)
+        self.admin = QCheckBox("Administrateur de ce PC Flux")
+        self.admin.setToolTip("Depuis FluxLite, il accepte les demandes de connexion, gère les comptes et crée des "
+                              "mots de passe provisoires. Chaque action est notée dans le journal de Flux.")
         f.addRow("Prénom", self.prenom)
         f.addRow("Nom", self.nom)
         f.addRow("Mail", self.mail)
         f.addRow("Entreprise", self.entreprise)
-        f.addRow("Mot de passe provisoire", self.mdp)
+        f.addRow("Mot de passe provisoire", ligne_mdp)
         f.addRow("", self.pilotage)
+        f.addRow("", self.admin)
         v.addLayout(f)
-        v.addWidget(etiquette("Communiquez ce mot de passe à la personne : elle pourra le changer depuis l'onglet "
-                              "Compte de FluxLite. Le compte est actif tout de suite."))
+        v.addWidget(etiquette(f"Communiquez ce mot de passe à la personne par un moyen sûr. Il est valable "
+                              f"{heures} h (jusqu'au {fin_provisoire(heures)}) et ne sert qu'une fois : à sa première "
+                              "connexion, FluxLite lui fait choisir son propre mot de passe. Majuscules, espaces et "
+                              "tirets n'ont pas d'importance. Le compte est actif tout de suite."))
         self.lbl = etiquette("", "aide")
         self.lbl.setStyleSheet(f"color: {C['danger']};")
         v.addWidget(self.lbl)
@@ -303,11 +321,9 @@ class DialogueCompte(QDialog):
             self.lbl.setText("Indiquez le prénom et le nom.")
         elif not ms.RE_MAIL.match(mail):
             self.lbl.setText("Adresse mail invalide.")
-        elif ms.mot_de_passe_valide(mdp):
-            self.lbl.setText(ms.mot_de_passe_valide(mdp))
         else:
             self.resultat = (mail, mdp, self.nom.text().strip(), self.prenom.text().strip(),
-                             self.entreprise.currentData(), self.pilotage.isChecked())
+                             self.entreprise.currentData(), self.pilotage.isChecked(), self.admin.isChecked())
             self.accept()
 
 
@@ -455,6 +471,9 @@ class PageFluxLite(QWidget):
             self.serveur = ms.ServeurFluxLite(DOSSIER, self.cfg, self.fournisseur, self._rappel, dessiner,
                                               APP_VERSION, self.pilote)
             self.serveur.plugins = getattr(self.fen, "plugins", None)
+            # Codes FluxLite (mot de passe oublié, double authentification) par les mails réglés dans Flux
+            self.serveur.envoyer_mail = lambda a, sujet, corps: self.fen.mailer.envoyer(sujet, corps, destinataire=a)
+            self.serveur.mail_pret = lambda: getattr(self.fen, "mailer", None) is not None and self.fen.mailer.pret()
         except Exception as e:  # noqa: BLE001
             self.erreur_init = str(e)
             self.fen.log_systeme(f"FluxLite indisponible : {e}", "erreur")
@@ -940,6 +959,13 @@ class PageFluxLite(QWidget):
         self.table.setRowCount(len(lignes))
         for i, c in enumerate(lignes):
             statut = ms.STATUTS.get(c["statut"], c["statut"]) + (" · en ligne" if c["id"] in actifs else "")
+            if c.get("role") == "admin":
+                statut += " · admin"
+            if c.get("totp") or c.get("double_mail") or c.get("cles"):
+                statut += " · 2FA"
+            if c.get("provisoire_expire"):
+                statut += (" · provisoire expiré" if c["provisoire_expire"] < time.time() else
+                           f" · provisoire jusqu'au {date_courte(c['provisoire_expire'])}")
             valeurs = [statut, c["prenom"], c["nom"], c["mail"], c["entreprise"] or "—",
                        "Autorisé" if c.get("pilotage") else "—", c["societe"] or "—",
                        date_courte(c["derniere_connexion"]),
@@ -990,8 +1016,13 @@ class PageFluxLite(QWidget):
             m.addAction("Suspendre le compte", lambda: self._statut(cid, "suspendu"))
         elif c["statut"] == "suspendu":
             m.addAction("Réactiver le compte", lambda: self._statut(cid, "actif"))
+        a = m.addAction("Administrateur de ce PC Flux", lambda: self._role(c, c.get("role") != "admin"))
+        a.setCheckable(True)
+        a.setChecked(c.get("role") == "admin")
         m.addSeparator()
         m.addAction("Réinitialiser le mot de passe…", lambda: self._reinitialiser(c))
+        if c.get("totp") or c.get("double_mail") or self.serveur.comptes.cles_appareils(c["id"]):
+            m.addAction("Retirer la double authentification…", lambda: self._retirer_2fa(c))
         m.addAction("Déconnecter tous ses appareils", lambda: self._deconnecter(c))
         m.addAction("Détails…", lambda: self._details(c))
         m.addSeparator()
@@ -1112,16 +1143,42 @@ class PageFluxLite(QWidget):
 
     def _reinitialiser(self, c):
         mdp = mot_de_passe_provisoire()
+        heures = int(self.cfg.get("fluxlite.provisoire_heures") or 72)
         if QMessageBox.question(self, "Réinitialiser le mot de passe",
-                                f"Créer un nouveau mot de passe pour {c['prenom']} {c['nom']} ?\nSes appareils "
-                                "seront déconnectés.") != QMessageBox.StandardButton.Yes:
+                                f"Créer un mot de passe provisoire pour {c['prenom']} {c['nom']} ?\nSes appareils "
+                                "seront déconnectés. Sa double authentification reste active.") \
+                != QMessageBox.StandardButton.Yes:
             return
-        self.serveur.comptes.changer_mot_de_passe(c["id"], mdp)
+        self.serveur.comptes.changer_mot_de_passe(c["id"], mdp, provisoire_heures=heures)
         self.serveur.comptes.revoquer_sessions(c["id"])
         QGuiApplication.clipboard().setText(mdp)
-        QMessageBox.information(self, "Nouveau mot de passe",
-                                f"Nouveau mot de passe provisoire (copié dans le presse-papiers) :\n\n{mdp}\n\n"
-                                "Transmettez-le à la personne par un moyen sûr. Il ne sera plus affiché.")
+        self.recharger()
+        QMessageBox.information(self, "Mot de passe provisoire",
+                                f"Mot de passe provisoire (copié dans le presse-papiers) :\n\n{mdp}\n\n"
+                                f"Valable jusqu'au {fin_provisoire(heures)}, une seule fois : à sa connexion, "
+                                "FluxLite lui fait choisir son propre mot de passe. Transmettez-le par un moyen sûr ; "
+                                "il ne sera plus affiché.")
+
+    def _role(self, c, admin):
+        if admin and QMessageBox.question(
+                self, "Administrateur",
+                f"Nommer {c['prenom']} {c['nom']} administrateur de ce PC Flux ?\n\nDepuis FluxLite, il pourra accepter "
+                "les demandes de connexion, suspendre ou réactiver des comptes, changer leur entreprise et leur droit "
+                "de pilotage, et créer des mots de passe provisoires. Il ne pourra pas modifier les autres "
+                "administrateurs. Chaque action est notée dans le journal de Flux.") != QMessageBox.StandardButton.Yes:
+            return
+        self.serveur.comptes.modifier_compte(c["id"], role="admin" if admin else "utilisateur")
+        self.recharger()
+
+    def _retirer_2fa(self, c):
+        if QMessageBox.question(self, "Double authentification",
+                                f"Retirer la double authentification de {c['prenom']} {c['nom']} (téléphone perdu, "
+                                "appli d'authentification effacée…) ?\nSes appareils seront déconnectés ; il pourra "
+                                "la réactiver dans FluxLite › Compte › Sécurité.") != QMessageBox.StandardButton.Yes:
+            return
+        self.serveur.comptes.retirer_deux_facteurs(c["id"])
+        self.serveur.comptes.revoquer_sessions(c["id"])
+        self.recharger()
 
     def _deconnecter(self, c):
         self.serveur.comptes.revoquer_sessions(c["id"])
@@ -1132,6 +1189,10 @@ class PageFluxLite(QWidget):
         texte = (f"{c['prenom']} {c['nom']} — {c['mail']}\nStatut : {ms.STATUTS.get(c['statut'])}\n"
                  f"Entreprise : {c['entreprise'] or 'aucune'} (société indiquée : {c['societe'] or '—'})\n"
                  f"Pilotage à distance : {'autorisé' if c.get('pilotage') else 'non'}\n"
+                 f"Rôle : {ms.ROLES.get(c.get('role') or 'utilisateur')}\n"
+                 f"Double authentification : {', '.join(x for x, ok in (('appli', c.get('totp')), ('e-mail', c.get('double_mail')), ('clé du téléphone', self.serveur.comptes.cles_appareils(c['id']))) if ok) or 'non'}\n"
+                 + (f"Mot de passe provisoire valable jusqu'au {date_courte(c['provisoire_expire'])}\n"
+                    if c.get("provisoire_expire") else "") +
                  f"Créé le : {date_courte(c['cree_le'])}\n"
                  f"Conditions d'utilisation acceptées : version {c['cgu_version'] or '—'} le {date_courte(c['cgu_le'])}\n"
                  f"Dernière connexion : {date_courte(c['derniere_connexion'])} depuis {c['derniere_ip'] or '—'}\n"
@@ -1152,12 +1213,14 @@ class PageFluxLite(QWidget):
     def _nouveau_compte(self):
         if self.serveur is None:
             return
-        d = DialogueCompte(self, self.serveur.comptes.entreprises())
+        heures = int(self.cfg.get("fluxlite.provisoire_heures") or 72)
+        d = DialogueCompte(self, self.serveur.comptes.entreprises(), heures)
         if d.exec() != QDialog.DialogCode.Accepted or not d.resultat:
             return
-        mail, mdp, nom, prenom, eid, pilotage = d.resultat
+        mail, mdp, nom, prenom, eid, pilotage, admin = d.resultat
         try:
-            self.serveur.comptes.creer_compte(mail, mdp, nom, prenom, "", "actif", eid, pilotage=pilotage)
+            self.serveur.comptes.creer_compte(mail, mdp, nom, prenom, "", "actif", eid, pilotage=pilotage,
+                                              provisoire_heures=heures, role="admin" if admin else "utilisateur")
         except ms.ErreurServeur as e:
             self.fen.toast(str(e), "erreur")
             return
