@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QGrid
                                QWidget)
 
 from . import onvif
-from .config import NIVEAUX, niveau_effectif
+from .config import BETA_SANS_BIOMETRIE, NIVEAUX, niveau_effectif
 from .sources import Detecteur, dessiner, est_lien_web, slug
 from .page_groupes import DialogueGroupe, PageGroupe  # noqa: F401
 from .taches import en_arriere_plan
@@ -93,7 +93,7 @@ class PageFlux(QWidget):
         zones = [copie_zone(z) for z in zones_options(p)]
         self.o = {"niveau": p.get("niveau", "global"), "detection": bool(p.get("detection", True)),
                   "visages": bool(p.get("visages", False)),
-                  "expressions": bool(p.get("expressions", False)), "plaques": bool(p.get("plaques", False)),
+                  "expressions": bool(p.get("expressions", False)) and not BETA_SANS_BIOMETRIE, "plaques": bool(p.get("plaques", False)),
                   "lire_plaques": bool(p.get("lire_plaques", False)), "enregistrer": False, "zones": zones,
                   "fleches": fleches_options(p)}
         self._construire(source)
@@ -144,6 +144,7 @@ class PageFlux(QWidget):
         self.p_plaques = Pastille("Plaques", "o_plaque")
         self.p_visages.setToolTip("Détecter les visages et reconnaître les personnes de la base")
         self.p_expr.setToolTip("Reconnaître l'expression de chaque visage (active aussi les visages)")
+        self.p_expr.setVisible(not BETA_SANS_BIOMETRIE)  # bêta 0.16 : retiré (AI Act)
         self.p_plaques.setToolTip("Détecter les véhicules et leurs plaques d'immatriculation")
         for w in (self.p_detection, self.p_visages, self.p_expr, self.p_plaques):
             ho.addWidget(w)
@@ -729,7 +730,7 @@ class PageFlux(QWidget):
 
     def _sync(self, *_):
         self.o["detection"] = self.p_detection.isChecked()
-        self.o["expressions"] = self.p_expr.isChecked()
+        self.o["expressions"] = self.p_expr.isChecked() and not BETA_SANS_BIOMETRIE
         self.o["visages"] = self.p_visages.isChecked() or self.o["expressions"]
         self.o["plaques"] = self.p_plaques.isChecked()
         self.o["lire_plaques"] = self.i_lire.isChecked() and self.o["plaques"]

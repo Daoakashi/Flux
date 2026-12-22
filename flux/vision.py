@@ -16,6 +16,8 @@ import urllib.request
 import cv2
 import numpy as np
 
+from .config import BETA_SANS_BIOMETRIE
+
 from .config import DOSSIER_MODELES, niveau_effectif
 
 CLASSES_VEHICULES = (2, 3, 5, 7)  # voiture, moto, bus, camion (COCO)
@@ -502,6 +504,8 @@ def fichier_visage(cle):
 
 
 def obtenir_reconnaisseur():
+    if BETA_SANS_BIOMETRIE:
+        raise RuntimeError("identification des visages retirée de la bêta 0.16 (RGPD art. 9)")
     with _LOCK:
         if "sface" not in _AUX:
             _AUX["sface"] = (cv2.FaceRecognizerSF.create(fichier_visage("sface"), ""), threading.Lock())
@@ -509,6 +513,8 @@ def obtenir_reconnaisseur():
 
 
 def obtenir_expression():
+    if BETA_SANS_BIOMETRIE:
+        raise RuntimeError("expressions du visage retirées de la bêta 0.16 (AI Act)")
     with _LOCK:
         if "expression" not in _AUX:
             from hsemotion_onnx.facial_emotions import HSEmotionRecognizer
@@ -1085,10 +1091,10 @@ class Pipeline:
         brut = brut[:8]
         sortie = []
         reco = None
-        if self.cfg.get("visages.reconnaissance") and brut and brut[0][4:14].any():
+        if not BETA_SANS_BIOMETRIE and self.cfg.get("visages.reconnaissance") and brut and brut[0][4:14].any():
             reco = self._ressource("sface", obtenir_reconnaisseur, "Reconnaissance des visages")
         fer = self._ressource("expressions", obtenir_expression, "Expressions du visage") if (
-            self.o.get("expressions") and brut) else None
+            self.o.get("expressions") and brut and not BETA_SANS_BIOMETRIE) else None
         for r in brut:
             x, y, fw, fh = (float(v) for v in r[:4])
             box = [int(x), int(y), int(x + fw), int(y + fh)]
@@ -1254,7 +1260,7 @@ class Pipeline:
             identifiee = p.personne is not None and p.personne[2] != "inconnu"
             delai_ecoule = t - p.debut >= self.cfg.get("alertes.delai_identification")
             if not p.alerte_envoyee and declencheur == "toutes" and (identifiee or delai_ecoule or not (
-                    self.o.get("visages") and self.cfg.get("visages.reconnaissance"))):
+                    self.o.get("visages") and self.cfg.get("visages.reconnaissance") and not BETA_SANS_BIOMETRIE)):
                 self._alerter(p, frame)  # attend la reconnaissance pour donner le nom dans l'alerte
             if not p.alerte_envoyee and declencheur == "inconnues" and (
                     t - p.debut >= self.cfg.get("alertes.delai_identification")) and (

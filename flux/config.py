@@ -50,6 +50,9 @@ _V = lire_version()
 APP_NOM = "Flux"
 APP_SOUS_TITRE = "Surveillance vidéo intelligente"
 APP_VERSION = _V["version"]
+# Bêta fermée 0.16 : ni déduction d'émotions (AI Act art. 5.1.f : interdite sur un lieu de travail depuis le 2/2/2025,
+# et une grande surface filme son personnel) ni identification des visages (RGPD art. 9). Audit juridique 22/12/2026.
+BETA_SANS_BIOMETRIE = True
 APP_CANAL = _V["canal"]
 
 FICHIER_CONFIG = os.path.join(RACINE, "config.json")
@@ -243,7 +246,7 @@ SCHEMA = [
     R("visages.score_min", "visages", "Confiance minimale d'un visage", "float", 0.75, "", None, 0.4, 0.99, 0.01),
     R("visages.taille_min", "visages", "Taille minimale d'un visage", "int", 28, "", None, 12, 200, 2, " px"),
     R("visages.reconnaissance", "visages", "Reconnaître les personnes", "bool", True,
-      "Compare chaque visage aux personnes de la base (modèle SFace)."),
+      "Compare chaque visage aux personnes de la base (modèle SFace). Indisponible dans la bêta 0.16 (RGPD art. 9)."),
     R("visages.seuil", "visages", "Seuil de reconnaissance", "float", 0.40,
       "Plus haut = moins d'erreurs mais plus de personnes non reconnues. Recommandé : 0,36 à 0,45.",
       None, 0.25, 0.75, 0.01),

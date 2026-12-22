@@ -1,8 +1,8 @@
-"""Page FluxLite : relie les téléphones Android (application FluxLite) à ce PC.
+"""Page FluxLite : relie les téléphones (application FluxLite 2) à ce PC, qui est un ENREGISTREUR (Flux 0.16).
 
-À gauche : le serveur (marche/arrêt, adresses, clé du serveur et QR code d'appairage).
-À droite : les comptes des clients (validation, entreprise, suspension, mot de passe, suppression) et les entreprises
-(caméras visibles par chacune).
+À gauche : le serveur (marche/arrêt, adresses, clé du PC et QR code d'appairage, accès hors WiFi).
+À droite : le propriétaire (code de prise de possession), les personnes qui ont accès et leurs droits, le journal
+des accès (qui a regardé quoi) et les téléphones connectés. Les comptes eux-mêmes sont sur le serveur Flux.
 """
 
 import os
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QMessageBox, QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
                                QVBoxLayout, QWidget)
 
+from . import enregistreur as er
 from . import mobile_serveur as ms
 from . import securite_comptes as sc
 from .config import RACINE
@@ -257,192 +258,109 @@ class CodeQR(QWidget):
 # ---------------------------------------------------------------------------
 # Dialogues
 # ---------------------------------------------------------------------------
-class DialogueCompte(QDialog):
-    """Création d'un compte par le responsable (sans passer par le téléphone)."""
+class DialogueDroits(QDialog):
+    """Inviter une personne (adresse mail) ou modifier ses droits : rôle, droits, caméras."""
 
-    def __init__(self, parent, entreprises, heures=72):
+    def __init__(self, parent, cameras, droits=None, role="membre", mail=None):
         super().__init__(parent)
-        self.heures = heures
-        self.setWindowTitle("Nouveau compte FluxLite")
-        self.setMinimumWidth(420)
-        v = QVBoxLayout(self)
-        f = QFormLayout()
-        self.prenom, self.nom, self.mail = QLineEdit(), QLineEdit(), QLineEdit()
-        self.entreprise = QComboBox()
-        self.entreprise.addItem("Aucune (aucune caméra visible)", None)
-        for e in entreprises:
-            self.entreprise.addItem(e["nom"], e["id"])
-        self.mdp = QLineEdit(mot_de_passe_provisoire())
-        self.mdp.setReadOnly(True)
-        self.mdp.setFont(QFont("monospace", 13))
-        b_copier = Bouton("Copier", "discret")
-        b_copier.clicked.connect(lambda: (QGuiApplication.clipboard().setText(self.mdp.text()),
-                                          b_copier.setText("Copié ✓")))
-        b_autre = Bouton("Autre", "discret")
-        b_autre.clicked.connect(lambda: (self.mdp.setText(mot_de_passe_provisoire()), b_copier.setText("Copier")))
-        ligne_mdp = QHBoxLayout()
-        ligne_mdp.addWidget(self.mdp, 1)
-        ligne_mdp.addWidget(b_copier)
-        ligne_mdp.addWidget(b_autre)
-        self.pilotage = QCheckBox("Autoriser le pilotage à distance")
-        self.pilotage.setToolTip(TEXTE_PILOTAGE)
-        self.admin = QCheckBox("Administrateur de ce PC Flux")
-        self.admin.setToolTip("Depuis FluxLite, il accepte les demandes de connexion, gère les comptes et crée des "
-                              "mots de passe provisoires. Chaque action est notée dans le journal de Flux.")
-        f.addRow("Prénom", self.prenom)
-        f.addRow("Nom", self.nom)
-        f.addRow("Mail", self.mail)
-        f.addRow("Entreprise", self.entreprise)
-        f.addRow("Mot de passe provisoire", ligne_mdp)
-        f.addRow("", self.pilotage)
-        f.addRow("", self.admin)
-        v.addLayout(f)
-        v.addWidget(etiquette(f"Communiquez ce mot de passe à la personne par un moyen sûr. Il est valable "
-                              f"{heures} h (jusqu'au {fin_provisoire(heures)}) et ne sert qu'une fois : à sa première "
-                              "connexion, FluxLite lui fait choisir son propre mot de passe. Majuscules, espaces et "
-                              "tirets n'ont pas d'importance. Le compte est actif tout de suite."))
-        self.lbl = etiquette("", "aide")
-        self.lbl.setStyleSheet(f"color: {C['danger']};")
-        v.addWidget(self.lbl)
-        h = QHBoxLayout()
-        h.addStretch(1)
-        b0 = Bouton("Annuler")
-        b0.clicked.connect(self.reject)
-        b1 = Bouton("Créer le compte", "primaire")
-        b1.clicked.connect(self._ok)
-        h.addWidget(b0)
-        h.addWidget(b1)
-        v.addLayout(h)
+        self.inviter = mail is None
+        self.setWindowTitle("Inviter une personne" if self.inviter else f"Droits de {mail}")
+        self.setMinimumWidth(520)
         self.resultat = None
-
-    def _ok(self):
-        mail, mdp = self.mail.text().strip(), self.mdp.text()
-        if not self.prenom.text().strip() or not self.nom.text().strip():
-            self.lbl.setText("Indiquez le prénom et le nom.")
-        elif not ms.RE_MAIL.match(mail):
-            self.lbl.setText("Adresse mail invalide.")
-        else:
-            self.resultat = (mail, mdp, self.nom.text().strip(), self.prenom.text().strip(),
-                             self.entreprise.currentData(), self.pilotage.isChecked(), self.admin.isChecked())
-            self.accept()
-
-
-class DialogueExportComptes(QDialog):
-    """Choix des comptes à copier vers un autre PC Flux, et mot de passe du fichier."""
-
-    def __init__(self, parent, comptes):
-        super().__init__(parent)
-        self.setWindowTitle("Transférer des comptes vers un autre PC Flux")
-        self.setMinimumSize(520, 520)
+        droits = droits or {}
         v = QVBoxLayout(self)
-        v.addWidget(etiquette("Les comptes choisis sont copiés dans un fichier chiffré, avec leur mot de passe (sous "
-                              "forme d'empreinte, jamais en clair), leur entreprise et leur droit de pilotage. Sur "
-                              "l'autre PC Flux : page FluxLite › Transférer › Importer. Les personnes se connectent "
-                              "ensuite avec le même mail et le même mot de passe, sans recréer de compte."))
-        self.liste = QListWidget()
-        for c in comptes:
-            it = QListWidgetItem(f"{c['prenom']} {c['nom']} · {c['mail']}"
-                                 + (f" · {c['entreprise']}" if c.get("entreprise") else "")
-                                 + ("" if c["statut"] == "actif" else f" ({ms.STATUTS.get(c['statut'], c['statut'])})"))
-            it.setData(Qt.ItemDataRole.UserRole, c["id"])
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(Qt.CheckState.Checked if c["statut"] == "actif" else Qt.CheckState.Unchecked)
-            self.liste.addItem(it)
-        v.addWidget(self.liste, 1)
-        h = QHBoxLayout()
-        for texte, etat in (("Tout cocher", Qt.CheckState.Checked), ("Tout décocher", Qt.CheckState.Unchecked)):
-            b = Bouton(texte, "fantome")
-            b.clicked.connect(lambda _=False, e=etat: [self.liste.item(i).setCheckState(e)
-                                                      for i in range(self.liste.count())])
-            h.addWidget(b)
-        h.addStretch(1)
-        v.addLayout(h)
         f = QFormLayout()
-        self.mdp, self.mdp2 = QLineEdit(), QLineEdit()
-        for c in (self.mdp, self.mdp2):
-            c.setEchoMode(QLineEdit.EchoMode.Password)
-        f.addRow("Mot de passe du fichier", self.mdp)
-        f.addRow("Confirmer", self.mdp2)
+        self.mail = QLineEdit(mail or "")
+        self.mail.setPlaceholderText("adresse@exemple.be")
+        self.mail.setReadOnly(not self.inviter)
+        f.addRow("Adresse mail", self.mail)
+        self.role = QComboBox()
+        self.role.addItem("Membre : les droits cochés ci-dessous", "membre")
+        self.role.addItem("Administrateur : tout voir et gérer les membres", "admin")
+        self.role.setCurrentIndex(1 if role == "admin" else 0)
+        self.role.currentIndexChanged.connect(self._role_change)
+        f.addRow("Rôle", self.role)
         v.addLayout(f)
-        v.addWidget(etiquette("Au moins 8 caractères. Il sera demandé à l'import : transmettez-le séparément du "
-                              "fichier (par téléphone, par exemple)."))
-        self.lbl = etiquette("", "aide")
-        self.lbl.setStyleSheet(f"color: {C['danger']};")
+        self.cases = {}
+        s_ = QLabel("DROITS")
+        s_.setObjectName("section")
+        v.addWidget(s_)
+        for cle, libelle in er.DROITS.items():
+            c = QCheckBox(libelle)
+            c.setChecked(bool(droits.get(cle, cle == "direct" and self.inviter)))
+            self.cases[cle] = c
+            v.addWidget(c)
+        s_ = QLabel("CAMÉRAS")
+        s_.setObjectName("section")
+        v.addWidget(s_)
+        self.toutes = QCheckBox("Toutes les caméras, y compris celles ajoutées plus tard")
+        self.toutes.setChecked(droits.get("cameras", "*" if self.inviter else []) == "*")
+        v.addWidget(self.toutes)
+        self.liste = QListWidget()
+        voulues = droits.get("cameras") if isinstance(droits.get("cameras"), list) else []
+        for nom in cameras:
+            it = QListWidgetItem(nom)
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setCheckState(Qt.CheckState.Checked if nom in voulues else Qt.CheckState.Unchecked)
+            self.liste.addItem(it)
+        self.liste.setMaximumHeight(160)
+        v.addWidget(self.liste)
+        self.toutes.toggled.connect(lambda x: self.liste.setEnabled(not x))
+        self.liste.setEnabled(not self.toutes.isChecked())
+        v.addWidget(etiquette("La reconnaissance des émotions et l'identification des visages ne sont jamais "
+                              "partagées (AI Act, RGPD). Chaque accès est noté dans le journal des accès de ce PC."))
+        self.lbl = etiquette("", "erreur")
         v.addWidget(self.lbl)
         h = QHBoxLayout()
         h.addStretch(1)
-        b0 = Bouton("Annuler")
-        b0.clicked.connect(self.reject)
-        b1 = Bouton("Enregistrer le fichier…", "primaire", "telecharger")
-        b1.clicked.connect(self._ok)
-        h.addWidget(b0)
-        h.addWidget(b1)
+        b = Bouton("Annuler")
+        b.clicked.connect(self.reject)
+        h.addWidget(b)
+        b = Bouton("Envoyer l'invitation" if self.inviter else "Enregistrer", "primaire")
+        b.clicked.connect(self._ok)
+        h.addWidget(b)
         v.addLayout(h)
-        self.ids = []
+        self._role_change()
+
+    def _role_change(self):
+        admin = self.role.currentData() == "admin"
+        for c in self.cases.values():
+            c.setEnabled(not admin)
+        self.toutes.setEnabled(not admin)
+        self.liste.setEnabled(not admin and not self.toutes.isChecked())
 
     def _ok(self):
-        self.ids = [self.liste.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.liste.count())
-                    if self.liste.item(i).checkState() == Qt.CheckState.Checked]
-        if not self.ids:
-            self.lbl.setText("Cochez au moins un compte.")
-        elif len(self.mdp.text()) < 8:
-            self.lbl.setText("Le mot de passe du fichier doit faire au moins 8 caractères.")
-        elif self.mdp.text() != self.mdp2.text():
-            self.lbl.setText("Les deux mots de passe diffèrent.")
+        mail = self.mail.text().strip().lower()
+        if self.inviter and ("@" not in mail or "." not in mail.split("@")[-1]):
+            self.lbl.setText("Adresse mail invalide.")
+            return
+        droits = {k: c.isChecked() for k, c in self.cases.items()}
+        if self.toutes.isChecked():
+            droits["cameras"] = "*"
         else:
-            self.accept()
+            droits["cameras"] = [self.liste.item(i).text() for i in range(self.liste.count())
+                                 if self.liste.item(i).checkState() == Qt.CheckState.Checked]
+        role = self.role.currentData()
+        if role == "membre" and not any(v for k, v in droits.items() if k != "cameras"):
+            self.lbl.setText("Cochez au moins un droit.")
+            return
+        self.resultat = (mail, role, droits)
+        self.accept()
 
 
-class DialogueValidation(QDialog):
-    def __init__(self, parent, compte, entreprises):
-        super().__init__(parent)
-        self.setWindowTitle("Valider le compte")
-        self.setMinimumWidth(420)
-        v = QVBoxLayout(self)
-        t = QLabel(f"{compte['prenom']} {compte['nom']}")
-        t.setObjectName("titre")
-        v.addWidget(t)
-        v.addWidget(etiquette(f"{compte['mail']}"
-                              f"{' · société indiquée : ' + compte['societe'] if compte['societe'] else ''}"
-                              f"\nInscrit le {date_courte(compte['cree_le'])}"
-                              f"{' depuis ' + compte['appareil'] if compte.get('appareil') else ''}", "soustitre"))
-        v.addSpacing(8)
-        v.addWidget(QLabel("Rattacher à l'entreprise :"))
-        self.combo = QComboBox()
-        for e in entreprises:
-            self.combo.addItem(e["nom"], e["id"])
-        self.combo.addItem("➕ Nouvelle entreprise…", "nouvelle")
-        if compte["societe"]:
-            i = self.combo.findText(compte["societe"], Qt.MatchFlag.MatchFixedString)
-            if i >= 0:
-                self.combo.setCurrentIndex(i)
-            elif not entreprises:
-                self.combo.setCurrentIndex(self.combo.count() - 1)
-        v.addWidget(self.combo)
-        self.nouvelle = QLineEdit(compte["societe"])
-        self.nouvelle.setPlaceholderText("Nom de la nouvelle entreprise")
-        v.addWidget(self.nouvelle)
-        self.combo.currentIndexChanged.connect(lambda *_: self.nouvelle.setVisible(self.combo.currentData() == "nouvelle"))
-        self.nouvelle.setVisible(self.combo.currentData() == "nouvelle")
-        v.addWidget(etiquette("Le compte verra seulement les caméras attribuées à cette entreprise (onglet "
-                              "Entreprises)."))
-        self.pilotage = QCheckBox("Autoriser le pilotage à distance")
-        self.pilotage.setToolTip(TEXTE_PILOTAGE)
-        v.addWidget(self.pilotage)
-        h = QHBoxLayout()
-        h.addStretch(1)
-        b0 = Bouton("Annuler")
-        b0.clicked.connect(self.reject)
-        b1 = Bouton("Valider le compte", "primaire")
-        b1.clicked.connect(self.accept)
-        h.addWidget(b0)
-        h.addWidget(b1)
-        v.addLayout(h)
+def resume_droits(role, droits):
+    if role in ("detenteur", "admin"):
+        return "Tout"
+    courts = {"direct": "Direct", "journal": "Journal", "alertes": "Alertes", "pilotage": "Réglages détection",
+              "commandes": "Caméras marche/arrêt", "armement": "Alarme", "reglages": "Voir réglages"}
+    return ", ".join(v for k, v in courts.items() if droits.get(k)) or "Aucun"
 
 
-# ---------------------------------------------------------------------------
-# Page
-# ---------------------------------------------------------------------------
+def resume_cameras(droits):
+    c = droits.get("cameras")
+    return "Toutes" if c == "*" else (", ".join(c) if c else "Aucune")
+
+
 class PageFluxLite(QWidget):
     def __init__(self, fen):
         super().__init__()
@@ -451,7 +369,7 @@ class PageFluxLite(QWidget):
         self.erreur_init = ""
         self.fournisseur = FournisseurCameras(fen.page_cameras)
         self.pilote = Pilote(self)
-        self._entreprise_courante = None
+        self._membres = None        # dernière liste reçue du serveur (membres + invitations)
         self._maj_bloquee = False
         self._construire()
         self._timer = QTimer(self)
@@ -471,9 +389,6 @@ class PageFluxLite(QWidget):
             self.serveur = ms.ServeurFluxLite(DOSSIER, self.cfg, self.fournisseur, self._rappel, dessiner,
                                               APP_VERSION, self.pilote)
             self.serveur.plugins = getattr(self.fen, "plugins", None)
-            # Codes FluxLite (mot de passe oublié, double authentification) par les mails réglés dans Flux
-            self.serveur.envoyer_mail = lambda a, sujet, corps: self.fen.mailer.envoyer(sujet, corps, destinataire=a)
-            self.serveur.mail_pret = lambda: getattr(self.fen, "mailer", None) is not None and self.fen.mailer.pret()
         except Exception as e:  # noqa: BLE001
             self.erreur_init = str(e)
             self.fen.log_systeme(f"FluxLite indisponible : {e}", "erreur")
@@ -487,7 +402,10 @@ class PageFluxLite(QWidget):
 
     def _rappel(self, texte, niveau="info"):
         """Depuis les fils du serveur : vers le journal de Flux (et une notification à l'écran)."""
-        if niveau == "alerte_compte":
+        if niveau == "alerte":
+            self.fen.log_systeme(texte, "ok", "FluxLite")
+            QTimer.singleShot(0, self.recharger)
+        elif niveau == "alerte_compte":
             self.fen.log_systeme(texte, "ok", "FluxLite")
             QTimer.singleShot(0, self.recharger)
         else:
@@ -574,9 +492,10 @@ class PageFluxLite(QWidget):
         haut.addWidget(self.lbl_etat)
         haut.addStretch(1)
         v.addLayout(haut)
-        v.addWidget(etiquette("Vos clients voient les caméras et reçoivent les alertes sur leur téléphone Android, "
-                              "avec l'application FluxLite. Les échanges sont chiffrés de bout en bout et liés à la "
-                              "clé de ce PC.", "soustitre"))
+        v.addWidget(etiquette("Ce PC est un enregistreur : son propriétaire et les personnes qu'il invite voient les "
+                              "caméras et reçoivent les alertes avec l'application FluxLite 2. Les comptes sont sur le "
+                              "serveur Flux ; les images, elles, ne quittent ce PC que chiffrées de bout en bout.",
+                              "soustitre"))
 
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setChildrenCollapsible(False)
@@ -646,6 +565,7 @@ class PageFluxLite(QWidget):
         gv.addSpacing(6)
         s = QLabel("INTERFACE WEB")
         s.setObjectName("section")
+        self._widgets_web = [s]
         gv.addWidget(s)
         self.lbl_web = etiquette("", "aide")
         self.lbl_web.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -673,6 +593,9 @@ class PageFluxLite(QWidget):
         gv.addLayout(hw)
         self.lbl_pare_feu = etiquette("", "aide")
         gv.addWidget(self.lbl_pare_feu)
+        # Flux 0.16 : l'interface web revient dans une prochaine version (les comptes sont sur le serveur Flux)
+        for w_ in self._widgets_web + [self.lbl_web, self.b_web_ouvrir, self.b_web_copier]:
+            w_.hide()
         gv.addSpacing(6)
         ligne = QHBoxLayout()
         s = QLabel("ACCÈS HORS WIFI")
@@ -702,96 +625,115 @@ class PageFluxLite(QWidget):
         defil.setMaximumWidth(520)
         split.addWidget(defil)
 
-        # --- colonne comptes / entreprises ------------------------------------------
+        # --- colonne propriétaire / accès ------------------------------------------
         self.onglets = QTabWidget()
-        self.onglets.addTab(self._onglet_comptes(), "Comptes")
-        self.onglets.addTab(self._onglet_entreprises(), "Entreprises")
+        self.onglets.addTab(self._onglet_acces(), "Propriétaire et accès")
+        self.onglets.addTab(self._onglet_journal(), "Journal des accès")
+        self.onglets.addTab(self._onglet_connectes(), "Connectés")
+        self.onglets.currentChanged.connect(lambda *_: self.recharger())
         split.addWidget(self.onglets)
         split.setStretchFactor(1, 1)
         v.addWidget(split, 1)
 
-    def _onglet_comptes(self):
+    def _tableau(self, colonnes):
+        t = QTableWidget(0, len(colonnes))
+        t.setHorizontalHeaderLabels(colonnes)
+        t.verticalHeader().setVisible(False)
+        t.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        t.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        t.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        t.setAlternatingRowColors(True)
+        t.setShowGrid(False)
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        t.horizontalHeader().setStretchLastSection(True)
+        return t
+
+    def _onglet_acces(self):
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 8, 0, 0)
+        self.lbl_enreg = etiquette("", "soustitre")
+        v.addWidget(self.lbl_enreg)
+        # code de prise de possession (seulement tant qu'il n'y a pas de détenteur)
+        self.carte_code = QWidget()
+        self.carte_code.setObjectName("carte")
+        cv = QVBoxLayout(self.carte_code)
+        cv.setContentsMargins(16, 12, 16, 12)
+        s_ = QLabel("CODE DE PRISE DE POSSESSION")
+        s_.setObjectName("section")
+        cv.addWidget(s_)
+        self.lbl_code = QLabel("—")
+        f = QFont("Consolas")
+        f.setStyleHint(QFont.StyleHint.Monospace)
+        f.setPixelSize(T.taille + 16)
+        f.setBold(True)
+        self.lbl_code.setFont(f)
+        self.lbl_code.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_code.setStyleSheet(f"color: {C['accent_vif']}; letter-spacing: 3px;")
+        cv.addWidget(self.lbl_code)
+        self.lbl_code_aide = etiquette("")
+        cv.addWidget(self.lbl_code_aide)
+        hb = Rangee()
+        self.b_code = Bouton("Nouveau code", "discret")
+        self.b_code.clicked.connect(lambda: self._action(lambda: self.serveur.enregistreur.nouveau_code(),
+                                                         "Nouveau code affiché."))
+        hb.addWidget(self.b_code)
+        hb.addStretch(1)
+        cv.addLayout(hb)
+        v.addWidget(self.carte_code)
+        # membres
         h = QHBoxLayout()
-        self.filtre = QLineEdit()
-        self.filtre.setPlaceholderText("Rechercher un nom, un mail, une entreprise…")
-        self.filtre.textChanged.connect(self._remplir_comptes)
-        h.addWidget(self.filtre, 1)
-        self.b_valider = Bouton("Valider", "primaire")
-        self.b_valider.clicked.connect(self._valider)
-        h.addWidget(self.b_valider)
-        b = Bouton("Nouveau compte", "discret", "plus")
-        b.clicked.connect(self._nouveau_compte)
+        s_ = QLabel("PERSONNES QUI ONT ACCÈS")
+        s_.setObjectName("section")
+        h.addWidget(s_, 1)
+        self.b_inviter = Bouton("Inviter…", "primaire", "plus")
+        self.b_inviter.clicked.connect(self._inviter)
+        h.addWidget(self.b_inviter)
+        b = Bouton("Actualiser", "discret")
+        b.clicked.connect(self._charger_membres)
         h.addWidget(b)
-        self.b_transfert = Bouton("Transférer", "discret", "reseau")
-        self.b_transfert.setToolTip("Copier des comptes vers un autre PC Flux, ou importer ceux d'un autre PC : les "
-                                    "personnes gardent leur mail et leur mot de passe.")
-        self.b_transfert.clicked.connect(self._menu_transfert)
-        h.addWidget(self.b_transfert)
         v.addLayout(h)
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(["Statut", "Prénom", "Nom", "Mail", "Entreprise", "Pilotage",
-                                              "Société indiquée",
-                                              "Dernière connexion", "Appareil"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.setAlternatingRowColors(True)
-        self.table.setShowGrid(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table = self._tableau(["Rôle", "Nom", "Mail", "Droits", "Caméras", "Double auth.", "Sur ce PC"])
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self._menu_compte)
-        self.table.cellDoubleClicked.connect(lambda *_: self._menu_compte(None))
-        self.table.itemSelectionChanged.connect(self._selection_compte)
+        self.table.customContextMenuRequested.connect(self._menu_membre)
+        self.table.cellDoubleClicked.connect(lambda *_: self._menu_membre(None))
         v.addWidget(self.table, 1)
-        self.lbl_comptes = etiquette("Clic droit sur un compte : valider, changer d'entreprise, suspendre, "
-                                     "réinitialiser le mot de passe, déconnecter, supprimer.")
-        v.addWidget(self.lbl_comptes)
+        v.addWidget(etiquette("Clic droit sur une personne : modifier ses droits, la retirer, ou la bloquer tout de "
+                              "suite sur ce PC (même sans Internet). Un changement s'applique en 30 secondes, y "
+                              "compris aux vidéos déjà ouvertes."))
+        hb = Rangee()
+        b = Bouton("Réinitialiser la propriété…", "danger")
+        b.setToolTip("Revente du PC, détenteur parti ou compte perdu : tous les accès sont retirés et un nouveau code "
+                     "de prise de possession s'affiche ici.")
+        b.clicked.connect(self._reinitialiser_propriete)
+        hb.addWidget(b)
+        hb.addStretch(1)
+        v.addLayout(hb)
         return w
 
-    def _onglet_entreprises(self):
+    def _onglet_journal(self):
         w = QWidget()
-        h = QHBoxLayout(w)
-        h.setContentsMargins(0, 8, 0, 0)
-        g = QVBoxLayout()
-        self.liste_ent = QListWidget()
-        self.liste_ent.setMaximumWidth(280)
-        self.liste_ent.currentItemChanged.connect(lambda *_: self._entreprise_choisie())
-        g.addWidget(self.liste_ent, 1)
-        hb = QHBoxLayout()
-        b = Bouton("Nouvelle", "primaire", "plus")
-        b.clicked.connect(self._nouvelle_entreprise)
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 8, 0, 0)
+        v.addWidget(etiquette("Qui a regardé quoi, et quand (connexions, vidéos en direct, journal, réglages). Gardé un "
+                              "an sur ce PC. À présenter en cas de contrôle (loi caméras) ; réservé à la sécurité, "
+                              "pas au contrôle du travail des employés (CCT n° 68)."))
+        self.table_journal = self._tableau(["Date", "Personne", "Rôle", "Action", "Détail"])
+        v.addWidget(self.table_journal, 1)
+        return w
+
+    def _onglet_connectes(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 8, 0, 0)
+        self.table_sessions = self._tableau(["Personne", "Rôle", "Appareil", "Adresse", "Depuis", "Accès jusqu'au"])
+        v.addWidget(self.table_sessions, 1)
+        hb = Rangee()
+        b = Bouton("Déconnecter", "discret")
+        b.clicked.connect(self._deconnecter_session)
         hb.addWidget(b)
-        self.b_ren_ent = Bouton("Renommer")
-        self.b_ren_ent.clicked.connect(self._renommer_entreprise)
-        hb.addWidget(self.b_ren_ent)
-        self.b_sup_ent = Bouton("Supprimer", "danger")
-        self.b_sup_ent.clicked.connect(self._supprimer_entreprise)
-        hb.addWidget(self.b_sup_ent)
-        g.addLayout(hb)
-        h.addLayout(g)
-        d = QVBoxLayout()
-        self.lbl_ent = QLabel("Choisissez une entreprise")
-        self.lbl_ent.setObjectName("titre")
-        d.addWidget(self.lbl_ent)
-        self.lbl_ent_info = etiquette("", "soustitre")
-        d.addWidget(self.lbl_ent_info)
-        self.chk_toutes = QCheckBox("Toutes les caméras, y compris celles ajoutées plus tard")
-        self.chk_toutes.toggled.connect(self._cameras_entreprise_changees)
-        d.addWidget(self.chk_toutes)
-        s = QLabel("CAMÉRAS VISIBLES")
-        s.setObjectName("section")
-        d.addWidget(s)
-        self.liste_cam = QListWidget()
-        self.liste_cam.itemChanged.connect(lambda *_: self._cameras_entreprise_changees())
-        d.addWidget(self.liste_cam, 1)
-        d.addWidget(etiquette("Les comptes de l'entreprise voient ces caméras et reçoivent leurs alertes. Le "
-                              "changement s'applique tout de suite, y compris aux vidéos déjà ouvertes."))
-        h.addLayout(d, 1)
+        hb.addStretch(1)
+        v.addLayout(hb)
         return w
 
     # --- état ------------------------------------------------------------------------------
@@ -926,8 +868,8 @@ class PageFluxLite(QWidget):
                 texte, c = f"● {r['message'] or 'Connexion au relais…'}", "attention"
         self.lbl_relais.setText(texte)
         self.lbl_relais.setStyleSheet(f"color: {C[c]}; font-weight: 600;")
-        if self.isVisible() and self.serveur is not None and not self.table.hasFocus():
-            self._remplir_comptes()
+        if self.isVisible() and self.serveur is not None:
+            self._rafraichir_enregistreur()
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -936,392 +878,203 @@ class PageFluxLite(QWidget):
     def recharger(self):
         if self.serveur is None:
             return
-        self._remplir_comptes()
-        self._remplir_entreprises()
+        self._rafraichir_enregistreur()
+        i = self.onglets.currentIndex()
+        if i == 0:
+            self._charger_membres()
+        elif i == 1:
+            self._remplir_journal()
+        else:
+            self._remplir_sessions()
         if hasattr(self.fen, "maj_badge_fluxlite") and hasattr(self.fen, "nav"):
             self.fen.maj_badge_fluxlite()
 
     def nb_en_attente(self):
-        if self.serveur is None:
-            return 0
-        return sum(1 for c in self.serveur.comptes.comptes() if c["statut"] == "attente")
+        return 0
 
-    # --- comptes ---------------------------------------------------------------------------
-    def _remplir_comptes(self):
-        if self.serveur is None:
+    # --- enregistreur et propriétaire ---------------------------------------------------------------
+    def _rafraichir_enregistreur(self):
+        e = self.serveur.enregistreur
+        statut = e.statut
+        det = e.detenteur()
+        lignes = [f"Serveur Flux : {er.STATUTS.get(statut, statut)}"]
+        if e.derniere_erreur:
+            lignes.append(f"Dernière erreur : {e.derniere_erreur}")
+        if det:
+            lignes.append(f"Détenteur : {det.get('nom')} ({det.get('email')})")
+        elif statut == "attente":
+            lignes.append("Bêta fermée : DMS Security doit activer ce PC avant qu'on puisse en prendre possession.")
+        if e.acces is None and det:
+            lignes.append("Hors ligne : les accès connus restent valables 24 h au plus.")
+        self.lbl_enreg.setText("\n".join(lignes))
+        code, expire = e.code_prise()
+        self.carte_code.setVisible(not det)
+        if not det:
+            self.lbl_code.setText(code or "…")
+            self.lbl_code_aide.setText(
+                ("Dans FluxLite 2 : « Ajouter un enregistreur », scannez le QR code à gauche, puis saisissez ce code. "
+                 f"Valable une seule fois, jusqu'au {date_courte(expire)}. Ne le montrez qu'au futur propriétaire."
+                 if code else "Le code s'affiche dès que ce PC joint le serveur Flux."))
+        self.b_inviter.setEnabled(bool(det))
+
+    def _action(self, f, ok_texte="", apres=None):
+        """Requête au serveur Flux hors du fil de l'interface, puis message et rechargement."""
+        def succes(r):
+            if ok_texte or (isinstance(r, dict) and r.get("message")):
+                self.fen.toast(ok_texte or r.get("message"), "ok")
+            if apres:
+                apres(r)
+            self.serveur.enregistreur.reveiller()
+            QTimer.singleShot(1500, self.recharger)
+
+        def erreur(texte):
+            QMessageBox.warning(self, "Serveur Flux", texte)
+        en_arriere_plan(f, succes, erreur)
+
+    def _charger_membres(self):
+        if self.serveur is None or not self.serveur.enregistreur.detenteur():
+            self._membres = None
+            self._remplir_membres()
             return
-        selection = self._compte_selectionne()
-        filtre = self.filtre.text().strip().lower()
-        comptes = self.serveur.comptes.comptes()
-        actifs = {cid for cid, t in self.serveur.connectes.items() if time.time() - t < 120}
-        lignes = [c for c in comptes if not filtre or filtre in " ".join(
-            str(c.get(k) or "") for k in ("prenom", "nom", "mail", "entreprise", "societe")).lower()]
+        en_arriere_plan(lambda: self.serveur.enregistreur.gerer_membres("liste"),
+                        lambda d: (setattr(self, "_membres", d), self._remplir_membres()),
+                        lambda _t: self._remplir_membres())
+
+    def _remplir_membres(self):
+        e = self.serveur.enregistreur
+        if self._membres is not None:
+            membres = self._membres.get("membres", [])
+            invitations = self._membres.get("invitations", [])
+        else:  # hors ligne : la dernière liste d'accès signée
+            membres = [{"compte_id": m["id"], "id": m.get("membre_id"), "role": m["role"], "prenom": m.get("nom"),
+                        "nom": "", "email": m.get("email"), "droits": m.get("droits", {}), "deux_facteurs": None}
+                       for m in e.membres()]
+            invitations = []
+        connectes = {s["compte"]["id"] for s in self.serveur.sessions_ouvertes()}
+        bloques = e.bloques
+        lignes = [("membre", m) for m in membres] + [("invitation", i) for i in invitations]
         self.table.setRowCount(len(lignes))
-        for i, c in enumerate(lignes):
-            statut = ms.STATUTS.get(c["statut"], c["statut"]) + (" · en ligne" if c["id"] in actifs else "")
-            if c.get("role") == "admin":
-                statut += " · admin"
-            if c.get("totp") or c.get("double_mail") or c.get("cles"):
-                statut += " · 2FA"
-            if c.get("provisoire_expire"):
-                statut += (" · provisoire expiré" if c["provisoire_expire"] < time.time() else
-                           f" · provisoire jusqu'au {date_courte(c['provisoire_expire'])}")
-            valeurs = [statut, c["prenom"], c["nom"], c["mail"], c["entreprise"] or "—",
-                       "Autorisé" if c.get("pilotage") else "—", c["societe"] or "—",
-                       date_courte(c["derniere_connexion"]),
-                       " · ".join(x for x in (c.get("appareil"), c.get("version_app")) if x) or "—"]
+        for r, (genre, m) in enumerate(lignes):
+            if genre == "membre":
+                etat = ("Bloqué" if m["compte_id"] in bloques else "En ligne" if m["compte_id"] in connectes else "—")
+                valeurs = [er.ROLES.get(m["role"], m["role"]), f"{m.get('prenom', '')} {m.get('nom', '')}".strip(),
+                           m.get("email", ""), resume_droits(m["role"], m["droits"]), resume_cameras(m["droits"]),
+                           "—" if m.get("deux_facteurs") is None else ("Oui" if m["deux_facteurs"] else "Non"), etat]
+            else:
+                valeurs = [f"Invité ({er.ROLES.get(m['role'], m['role']).lower()})", "—", m["email"],
+                           resume_droits(m["role"], m["droits"]), resume_cameras(m["droits"]), "—",
+                           f"Invitation jusqu'au {date_courte(m['expire_le'])}"]
             for j, val in enumerate(valeurs):
-                it = QTableWidgetItem(val)
-                it.setData(Qt.ItemDataRole.UserRole, c["id"])
-                if j == 0:
-                    it.setForeground(QColor(C[COULEURS_STATUT.get(c["statut"], "texte2")]))
-                self.table.setItem(i, j, it)
-            if c["id"] == selection:
-                self.table.selectRow(i)
-        attente = sum(1 for c in comptes if c["statut"] == "attente")
-        self.onglets.setTabText(0, f"Comptes ({len(comptes)})" + (f" · {attente} à valider" if attente else ""))
-        self._selection_compte()
+                it = QTableWidgetItem(str(val))
+                it.setData(Qt.ItemDataRole.UserRole, (genre, m))
+                if j == 0 and m.get("role") == "detenteur":
+                    it.setForeground(QColor(C["accent_vif"]))
+                if j == 6 and val == "Bloqué":
+                    it.setForeground(QColor(C["danger"]))
+                self.table.setItem(r, j, it)
+        self.onglets.setTabText(0, f"Propriétaire et accès ({len(membres)})")
 
-    def _compte_selectionne(self):
-        r = self.table.currentRow()
-        it = self.table.item(r, 0) if r >= 0 else None
-        return it.data(Qt.ItemDataRole.UserRole) if it else None
+    def _cameras(self):
+        return [c["nom"] for c in self.fournisseur.cameras()]
 
-    def _selection_compte(self):
-        cid = self._compte_selectionne()
-        c = self.serveur.comptes.compte(cid) if (cid and self.serveur) else None
-        self.b_valider.setEnabled(bool(c and c["statut"] == "attente"))
-
-    def _menu_compte(self, pos):
-        cid = self._compte_selectionne()
-        if cid is None or self.serveur is None:
-            return
-        c = self.serveur.comptes.compte(cid)
-        m = QMenu(self)
-        if c["statut"] == "attente":
-            m.addAction("Valider le compte…", self._valider)
-        sous = m.addMenu("Entreprise")
-        for e in self.serveur.comptes.entreprises():
-            a = sous.addAction(e["nom"], lambda eid=e["id"]: self._changer_entreprise(cid, eid))
-            a.setCheckable(True)
-            a.setChecked(e["id"] == c["entreprise_id"])
-        sous.addSeparator()
-        sous.addAction("Aucune", lambda: self._changer_entreprise(cid, None))
-        a = m.addAction("Autoriser le pilotage à distance",
-                        lambda: self._pilotage(c, not c.get("pilotage")))
-        a.setCheckable(True)
-        a.setChecked(bool(c.get("pilotage")))
-        a.setToolTip(TEXTE_PILOTAGE)
-        if c["statut"] == "actif":
-            m.addAction("Suspendre le compte", lambda: self._statut(cid, "suspendu"))
-        elif c["statut"] == "suspendu":
-            m.addAction("Réactiver le compte", lambda: self._statut(cid, "actif"))
-        a = m.addAction("Administrateur de ce PC Flux", lambda: self._role(c, c.get("role") != "admin"))
-        a.setCheckable(True)
-        a.setChecked(c.get("role") == "admin")
-        m.addSeparator()
-        m.addAction("Réinitialiser le mot de passe…", lambda: self._reinitialiser(c))
-        if c.get("totp") or c.get("double_mail") or self.serveur.comptes.cles_appareils(c["id"]):
-            m.addAction("Retirer la double authentification…", lambda: self._retirer_2fa(c))
-        m.addAction("Déconnecter tous ses appareils", lambda: self._deconnecter(c))
-        m.addAction("Détails…", lambda: self._details(c))
-        m.addSeparator()
-        m.addAction("Supprimer le compte…", lambda: self._supprimer_compte(c))
-        m.exec(self.table.viewport().mapToGlobal(pos) if pos is not None else self.cursor().pos())
-
-    # --- transfert de comptes entre PC Flux --------------------------------------------------------
-    def _menu_transfert(self):
-        m = QMenu(self)
-        m.addAction("Exporter des comptes vers un autre PC Flux…", self._exporter_comptes)
-        m.addAction("Importer des comptes d'un autre PC Flux…", self._importer_comptes)
-        m.exec(self.b_transfert.mapToGlobal(self.b_transfert.rect().bottomLeft()))
-
-    def _exporter_comptes(self):
-        from PySide6.QtWidgets import QFileDialog
-        if self.serveur is None:
-            return
-        comptes = self.serveur.comptes.comptes()
-        if not comptes:
-            return self.fen.toast("Aucun compte à transférer.", "info")
-        d = DialogueExportComptes(self, comptes)
-        if d.exec() != QDialog.DialogCode.Accepted:
-            return
-        nom = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in self.serveur.nom).strip("-") or "Flux"
-        chemin, _ = QFileDialog.getSaveFileName(
-            self, "Enregistrer le transfert de comptes",
-            os.path.join(os.path.expanduser("~"), f"comptes-{nom}-{datetime.now():%Y%m%d}{ms.EXTENSION_TRANSFERT}"),
-            f"Transfert de comptes Flux (*{ms.EXTENSION_TRANSFERT})")
-        if not chemin:
-            return
-        if not chemin.endswith(ms.EXTENSION_TRANSFERT):
-            chemin += ms.EXTENSION_TRANSFERT
-        try:
-            octets = ms.exporter_comptes(self.serveur.comptes, d.ids, d.mdp.text(), self.serveur.nom)
-            with open(chemin, "wb") as f:
-                f.write(octets)
-        except (OSError, ms.ErreurServeur) as e:
-            return self.fen.toast(f"Export impossible : {e}", "erreur")
-        self.fen.toast(f"{len(d.ids)} compte(s) exporté(s) dans {os.path.basename(chemin)}.", "ok")
-
-    def _importer_comptes(self):
-        from PySide6.QtWidgets import QFileDialog
-        if self.serveur is None:
-            return
-        chemin, _ = QFileDialog.getOpenFileName(self, "Importer des comptes", os.path.expanduser("~"),
-                                                f"Transfert de comptes Flux (*{ms.EXTENSION_TRANSFERT});;Tous (*)")
-        if not chemin:
-            return
-        mdp, ok = QInputDialog.getText(self, "Importer des comptes", "Mot de passe du fichier :",
-                                       QLineEdit.EchoMode.Password)
-        if not ok:
-            return
-        try:
-            with open(chemin, "rb") as f:
-                donnees = ms.lire_transfert(f.read(), mdp)
-        except (OSError, ms.ErreurServeur) as e:
-            return self.fen.toast(f"Import impossible : {e}", "erreur")
-        liste = donnees["comptes"]
-        deja = [c for c in liste if self.serveur.comptes.compte_par_mail(str(c.get("mail", "")))]
-        boite = QMessageBox(self)
-        boite.setWindowTitle("Importer des comptes")
-        boite.setText(f"{len(liste)} compte(s) venant de « {donnees.get('serveur') or 'un autre PC Flux'} »"
-                      + (f", dont {len(deja)} déjà présent(s) ici." if deja else "."))
-        boite.setInformativeText("Les entreprises manquantes sont créées sans caméra : choisissez ensuite leurs "
-                                 "caméras dans l'onglet Entreprises.")
-        b_aj = boite.addButton("Importer les nouveaux", QMessageBox.ButtonRole.AcceptRole)
-        b_tout = boite.addButton("Importer et mettre à jour les existants", QMessageBox.ButtonRole.ApplyRole) \
-            if deja else None
-        boite.addButton("Annuler", QMessageBox.ButtonRole.RejectRole)
-        boite.exec()
-        if boite.clickedButton() not in (b_aj, b_tout) or boite.clickedButton() is None:
-            return
-        ajoutes, maj, ignores = ms.importer_comptes(self.serveur.comptes, donnees,
-                                                    remplacer=boite.clickedButton() is b_tout)
-        self._remplir_comptes()
-        if hasattr(self, "_remplir_entreprises"):
-            self._remplir_entreprises()
-        self.fen.toast(f"Import terminé : {ajoutes} ajouté(s), {maj} mis à jour, {ignores} ignoré(s).", "ok")
-
-    def _valider(self):
-        cid = self._compte_selectionne()
-        if cid is None:
-            return
-        c = self.serveur.comptes.compte(cid)
-        d = DialogueValidation(self, c, self.serveur.comptes.entreprises())
-        if d.exec() != QDialog.DialogCode.Accepted:
-            return
-        eid = d.combo.currentData()
-        try:
-            if eid == "nouvelle":
-                eid = self.serveur.comptes.creer_entreprise(d.nouvelle.text())
-            self.serveur.comptes.modifier_compte(cid, statut="actif", entreprise_id=eid,
-                                                 pilotage=int(d.pilotage.isChecked()))
-        except ms.ErreurServeur as e:
-            self.fen.toast(str(e), "erreur")
-            return
-        self.fen.toast(f"Compte de {c['prenom']} {c['nom']} validé.", "ok")
-        self.recharger()
-        if eid and not self.serveur.comptes.entreprise(eid)["cameras"] and \
-                not self.serveur.comptes.entreprise(eid)["toutes"]:
-            self.fen.toast("Cette entreprise n'a encore aucune caméra : choisissez-les dans l'onglet Entreprises.")
-
-    def _changer_entreprise(self, cid, eid):
-        self.serveur.comptes.modifier_compte(cid, entreprise_id=eid)
-        self.recharger()
-
-    def _pilotage(self, c, autoriser):
-        if autoriser and QMessageBox.question(
-                self, "Pilotage à distance", f"Autoriser {c['prenom']} {c['nom']} à piloter Flux ?\n\n{TEXTE_PILOTAGE}") \
-                != QMessageBox.StandardButton.Yes:
-            return
-        self.serveur.comptes.modifier_compte(c["id"], pilotage=int(autoriser))
-        self.recharger()
-
-    def _statut(self, cid, statut):
-        self.serveur.comptes.modifier_compte(cid, statut=statut)
-        self.recharger()
-
-    def _reinitialiser(self, c):
-        mdp = mot_de_passe_provisoire()
-        heures = int(self.cfg.get("fluxlite.provisoire_heures") or 72)
-        if QMessageBox.question(self, "Réinitialiser le mot de passe",
-                                f"Créer un mot de passe provisoire pour {c['prenom']} {c['nom']} ?\nSes appareils "
-                                "seront déconnectés. Sa double authentification reste active.") \
-                != QMessageBox.StandardButton.Yes:
-            return
-        self.serveur.comptes.changer_mot_de_passe(c["id"], mdp, provisoire_heures=heures)
-        self.serveur.comptes.revoquer_sessions(c["id"])
-        QGuiApplication.clipboard().setText(mdp)
-        self.recharger()
-        QMessageBox.information(self, "Mot de passe provisoire",
-                                f"Mot de passe provisoire (copié dans le presse-papiers) :\n\n{mdp}\n\n"
-                                f"Valable jusqu'au {fin_provisoire(heures)}, une seule fois : à sa connexion, "
-                                "FluxLite lui fait choisir son propre mot de passe. Transmettez-le par un moyen sûr ; "
-                                "il ne sera plus affiché.")
-
-    def _role(self, c, admin):
-        if admin and QMessageBox.question(
-                self, "Administrateur",
-                f"Nommer {c['prenom']} {c['nom']} administrateur de ce PC Flux ?\n\nDepuis FluxLite, il pourra accepter "
-                "les demandes de connexion, suspendre ou réactiver des comptes, changer leur entreprise et leur droit "
-                "de pilotage, et créer des mots de passe provisoires. Il ne pourra pas modifier les autres "
-                "administrateurs. Chaque action est notée dans le journal de Flux.") != QMessageBox.StandardButton.Yes:
-            return
-        self.serveur.comptes.modifier_compte(c["id"], role="admin" if admin else "utilisateur")
-        self.recharger()
-
-    def _retirer_2fa(self, c):
-        if QMessageBox.question(self, "Double authentification",
-                                f"Retirer la double authentification de {c['prenom']} {c['nom']} (téléphone perdu, "
-                                "appli d'authentification effacée…) ?\nSes appareils seront déconnectés ; il pourra "
-                                "la réactiver dans FluxLite › Compte › Sécurité.") != QMessageBox.StandardButton.Yes:
-            return
-        self.serveur.comptes.retirer_deux_facteurs(c["id"])
-        self.serveur.comptes.revoquer_sessions(c["id"])
-        self.recharger()
-
-    def _deconnecter(self, c):
-        self.serveur.comptes.revoquer_sessions(c["id"])
-        self.fen.toast(f"{c['prenom']} {c['nom']} : tous les appareils sont déconnectés.", "ok")
-
-    def _details(self, c):
-        sessions = self.serveur.comptes.sessions(c["id"])
-        texte = (f"{c['prenom']} {c['nom']} — {c['mail']}\nStatut : {ms.STATUTS.get(c['statut'])}\n"
-                 f"Entreprise : {c['entreprise'] or 'aucune'} (société indiquée : {c['societe'] or '—'})\n"
-                 f"Pilotage à distance : {'autorisé' if c.get('pilotage') else 'non'}\n"
-                 f"Rôle : {ms.ROLES.get(c.get('role') or 'utilisateur')}\n"
-                 f"Double authentification : {', '.join(x for x, ok in (('appli', c.get('totp')), ('e-mail', c.get('double_mail')), ('clé du téléphone', self.serveur.comptes.cles_appareils(c['id']))) if ok) or 'non'}\n"
-                 + (f"Mot de passe provisoire valable jusqu'au {date_courte(c['provisoire_expire'])}\n"
-                    if c.get("provisoire_expire") else "") +
-                 f"Créé le : {date_courte(c['cree_le'])}\n"
-                 f"Conditions d'utilisation acceptées : version {c['cgu_version'] or '—'} le {date_courte(c['cgu_le'])}\n"
-                 f"Dernière connexion : {date_courte(c['derniere_connexion'])} depuis {c['derniere_ip'] or '—'}\n"
-                 f"Appareil : {c['appareil'] or '—'} · FluxLite {c['version_app'] or '—'}\n\n"
-                 f"Sessions ouvertes : {len(sessions)}\n" +
-                 "\n".join(f"  • {s['appareil'] or 'Appareil'} — {s['ip']} — actif {date_courte(s['activite'])}"
-                           for s in sessions))
-        QMessageBox.information(self, "Compte FluxLite", texte)
-
-    def _supprimer_compte(self, c):
-        if QMessageBox.question(self, "Supprimer le compte",
-                                f"Supprimer définitivement le compte de {c['prenom']} {c['nom']} ({c['mail']}) ?") \
-                != QMessageBox.StandardButton.Yes:
-            return
-        self.serveur.comptes.supprimer_compte(c["id"])
-        self.recharger()
-
-    def _nouveau_compte(self):
-        if self.serveur is None:
-            return
-        heures = int(self.cfg.get("fluxlite.provisoire_heures") or 72)
-        d = DialogueCompte(self, self.serveur.comptes.entreprises(), heures)
+    def _inviter(self):
+        d = DialogueDroits(self, self._cameras())
         if d.exec() != QDialog.DialogCode.Accepted or not d.resultat:
             return
-        mail, mdp, nom, prenom, eid, pilotage, admin = d.resultat
-        try:
-            self.serveur.comptes.creer_compte(mail, mdp, nom, prenom, "", "actif", eid, pilotage=pilotage,
-                                              provisoire_heures=heures, role="admin" if admin else "utilisateur")
-        except ms.ErreurServeur as e:
-            self.fen.toast(str(e), "erreur")
-            return
-        QGuiApplication.clipboard().setText(mdp)
-        self.fen.toast(f"Compte créé pour {prenom} {nom}. Mot de passe copié dans le presse-papiers.", "ok")
-        self.recharger()
+        mail, role, droits = d.resultat
+        self._action(lambda: self.serveur.enregistreur.gerer_membres("inviter", email=mail, role=role, droits=droits))
 
-    # --- entreprises ---------------------------------------------------------------------
-    def _remplir_entreprises(self):
-        courante = self._entreprise_courante
-        self.liste_ent.blockSignals(True)
-        self.liste_ent.clear()
-        for e in self.serveur.comptes.entreprises():
-            it = QListWidgetItem(f"{e['nom']}  ·  {e['nb']} compte{'s' if e['nb'] > 1 else ''}")
-            it.setData(Qt.ItemDataRole.UserRole, e["id"])
-            self.liste_ent.addItem(it)
-            if e["id"] == courante:
-                self.liste_ent.setCurrentItem(it)
-        self.liste_ent.blockSignals(False)
-        if self.liste_ent.currentItem() is None and self.liste_ent.count():
-            self.liste_ent.setCurrentRow(0)
-        self._entreprise_choisie()
+    def _menu_membre(self, pos):
+        r = self.table.currentRow()
+        it = self.table.item(r, 0) if r >= 0 else None
+        if it is None:
+            return
+        genre, m = it.data(Qt.ItemDataRole.UserRole)
+        e = self.serveur.enregistreur
+        menu = QMenu(self)
+        if genre == "invitation":
+            menu.addAction("Annuler l'invitation", lambda: self._action(
+                lambda: e.gerer_membres("invitation_annuler", id=m["id"]), "Invitation annulée."))
+        elif m["role"] == "detenteur":
+            a = menu.addAction("Détenteur : changez-le avec « Réinitialiser la propriété » ou depuis FluxLite")
+            a.setEnabled(False)
+        else:
+            if m.get("id"):
+                menu.addAction("Modifier les droits…", lambda: self._modifier(m))
+                menu.addAction("Retirer l'accès…", lambda: self._retirer(m))
+            bloque = m["compte_id"] in e.bloques
+            menu.addAction("Débloquer sur ce PC" if bloque else "Bloquer tout de suite sur ce PC",
+                           lambda: self._bloquer(m, not bloque))
+        menu.exec(self.table.viewport().mapToGlobal(pos) if pos is not None else self.cursor().pos())
 
-    def _entreprise_choisie(self):
-        it = self.liste_ent.currentItem()
-        e = self.serveur.comptes.entreprise(it.data(Qt.ItemDataRole.UserRole)) if it and self.serveur else None
-        self._entreprise_courante = e["id"] if e else None
-        for w in (self.b_ren_ent, self.b_sup_ent, self.chk_toutes, self.liste_cam):
-            w.setEnabled(e is not None)
-        self._maj_bloquee = True
-        self.liste_cam.clear()
-        if e is None:
-            self.lbl_ent.setText("Aucune entreprise" if not self.liste_ent.count() else "Choisissez une entreprise")
-            self.lbl_ent_info.setText("Créez une entreprise pour chaque client (ex. « Magasin Centre »), puis "
-                                      "choisissez les caméras qu'elle peut voir.")
-            self.chk_toutes.setChecked(False)
-            self._maj_bloquee = False
+    def _modifier(self, m):
+        d = DialogueDroits(self, self._cameras(), m["droits"], m["role"], m["email"])
+        if d.exec() != QDialog.DialogCode.Accepted or not d.resultat:
             return
-        self.lbl_ent.setText(e["nom"])
-        membres = [c for c in self.serveur.comptes.comptes() if c["entreprise_id"] == e["id"]]
-        self.lbl_ent_info.setText(", ".join(f"{c['prenom']} {c['nom']}" for c in membres) or "Aucun compte pour "
-                                  "l'instant.")
-        self.chk_toutes.setChecked(e["toutes"])
-        noms = self.fen.page_cameras.noms_cameras()
-        for nom in noms + [n for n in e["cameras"] if n not in noms]:
-            it = QListWidgetItem(nom if nom in noms else f"{nom} (caméra fermée)")
-            it.setData(Qt.ItemDataRole.UserRole, nom)
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(Qt.CheckState.Checked if (e["toutes"] or nom in e["cameras"]) else Qt.CheckState.Unchecked)
-            if e["toutes"]:
-                it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-            self.liste_cam.addItem(it)
-        self._maj_bloquee = False
+        _, role, droits = d.resultat
+        self._action(lambda: self.serveur.enregistreur.gerer_membres("modifier", membre_id=m["id"], role=role,
+                                                                     droits=droits))
 
-    def _cameras_entreprise_changees(self):
-        if self._maj_bloquee or self._entreprise_courante is None:
+    def _retirer(self, m):
+        if QMessageBox.question(self, "Retirer l'accès", f"Retirer l'accès de {m['email']} à ce PC Flux ?\nSes vidéos "
+                                "ouvertes sont coupées dans les 30 secondes.") != QMessageBox.StandardButton.Yes:
             return
-        cams = [self.liste_cam.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.liste_cam.count())
-                if self.liste_cam.item(i).checkState() == Qt.CheckState.Checked]
-        toutes = self.chk_toutes.isChecked()
-        e = self.serveur.comptes.entreprise(self._entreprise_courante)
-        if toutes and not e["toutes"]:
-            cams = e["cameras"]  # garder la sélection précédente si on décoche « toutes » plus tard
-        self.serveur.comptes.modifier_entreprise(self._entreprise_courante, cameras=cams, toutes=toutes)
-        if toutes != e["toutes"]:
-            self._entreprise_choisie()
+        self._action(lambda: self.serveur.enregistreur.gerer_membres("retirer", membre_id=m["id"]))
 
-    def _nouvelle_entreprise(self):
-        nom, ok = QInputDialog.getText(self, "Nouvelle entreprise", "Nom de l'entreprise (client) :")
-        if not ok or not nom.strip():
-            return
-        try:
-            self._entreprise_courante = self.serveur.comptes.creer_entreprise(nom)
-        except ms.ErreurServeur as e:
-            self.fen.toast(str(e), "erreur")
-            return
-        self.recharger()
+    def _bloquer(self, m, oui):
+        self.serveur.enregistreur.bloquer(m["compte_id"], oui)
+        if oui:
+            self.serveur.fermer_sessions(m["compte_id"])
+        self.fen.toast(f"{m['email']} {'bloqué' if oui else 'débloqué'} sur ce PC.", "ok")
+        self._remplir_membres()
 
-    def _renommer_entreprise(self):
-        e = self.serveur.comptes.entreprise(self._entreprise_courante) if self._entreprise_courante else None
-        if not e:
+    def _reinitialiser_propriete(self):
+        texte, ok = QInputDialog.getText(
+            self, "Réinitialiser la propriété",
+            "Tous les accès FluxLite à ce PC seront retirés (détenteur compris) et un nouveau code de prise de "
+            "possession s'affichera. L'enregistrement continue.\n\nÀ faire en cas de revente, de départ du détenteur "
+            "ou de compte perdu.\n\nTapez RÉINITIALISER pour confirmer :")
+        if not ok or texte.strip().upper() not in ("RÉINITIALISER", "REINITIALISER"):
             return
-        nom, ok = QInputDialog.getText(self, "Renommer l'entreprise", "Nouveau nom :", text=e["nom"])
-        if ok and nom.strip():
-            try:
-                self.serveur.comptes.modifier_entreprise(e["id"], nom=nom)
-            except ms.ErreurServeur as ex:
-                self.fen.toast(str(ex), "erreur")
-            self.recharger()
 
-    def _supprimer_entreprise(self):
-        e = self.serveur.comptes.entreprise(self._entreprise_courante) if self._entreprise_courante else None
-        if not e:
-            return
-        if QMessageBox.question(self, "Supprimer l'entreprise",
-                                f"Supprimer « {e['nom']} » ? Ses comptes sont gardés mais ne verront plus aucune "
-                                "caméra.") != QMessageBox.StandardButton.Yes:
-            return
-        self.serveur.comptes.supprimer_entreprise(e["id"])
-        self._entreprise_courante = None
-        self.recharger()
+        def faire():
+            code = self.serveur.enregistreur.nouveau_code(reinitialiser=True)
+            self.serveur.fermer_sessions()
+            return code
+        self._action(faire, "Propriété réinitialisée : un nouveau code est affiché.",
+                     lambda _c: setattr(self, "_membres", None))
+
+    # --- journal des accès et connectés ---------------------------------------------------------------
+    def _remplir_journal(self):
+        actions = {"connexion": "Connexion", "direct": "Vidéo en direct", "journal": "Journal", "photo": "Photo",
+                   "reglage": "Réglage"}
+        lignes = self.serveur.lire_journal_acces(1000)
+        self.table_journal.setRowCount(len(lignes))
+        for r, x in enumerate(lignes):
+            for j, val in enumerate([datetime.fromtimestamp(x["t"]).strftime("%d/%m/%Y %H:%M:%S"),
+                                     f"{x.get('nom') or ''} ({x.get('mail')})", er.ROLES.get(x.get("role"), ""),
+                                     actions.get(x["action"], x["action"]), x.get("detail", "")]):
+                self.table_journal.setItem(r, j, QTableWidgetItem(str(val)))
+
+    def _remplir_sessions(self):
+        sessions = self.serveur.sessions_ouvertes()
+        self.table_sessions.setRowCount(len(sessions))
+        for r, s_ in enumerate(sessions):
+            c = s_["compte"]
+            for j, val in enumerate([f"{c.get('prenom')} ({c.get('mail')})", er.ROLES.get(c["role"], c["role"]),
+                                     s_.get("appareil") or "—", s_.get("ip") or "—", date_courte(s_["cree_le"]),
+                                     date_courte(c.get("expire_le"))]):
+                it = QTableWidgetItem(str(val))
+                it.setData(Qt.ItemDataRole.UserRole, c["id"])
+                self.table_sessions.setItem(r, j, it)
+        self.onglets.setTabText(2, f"Connectés ({len(sessions)})")
+
+    def _deconnecter_session(self):
+        r = self.table_sessions.currentRow()
+        it = self.table_sessions.item(r, 0) if r >= 0 else None
+        if it is not None:
+            self.serveur.fermer_sessions(it.data(Qt.ItemDataRole.UserRole))
+            self._remplir_sessions()
 
     def _copier(self, texte):
         if texte:

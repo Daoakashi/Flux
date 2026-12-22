@@ -73,6 +73,19 @@ def preparer():
         json.dump(v, f, indent=2, ensure_ascii=False)
         f.write("\n")
     print(f"Adresse du serveur et clé de vérification ajoutées au code livré ({adresse()}).")
+    # Flux 0.16 : clé publique qui signe les laissez-passer et les listes d'accès (vérifiés hors ligne par Flux)
+    try:
+        with urllib.request.urlopen(adresse() + "/api/comptes/cle-publique", timeout=30) as r:
+            k = json.loads(r.read())
+        if not (k.get("kid") and k.get("spki")):
+            raise ValueError("réponse incomplète")
+    except Exception as e:  # noqa: BLE001
+        sys.exit(f"Clé des comptes introuvable sur {adresse()} ({e}) : déployez d'abord flux-server.")
+    with open("flux/confiance_comptes.json", "w", encoding="utf-8") as f:
+        json.dump({"cles": {k["kid"]: k["spki"]},
+                   "note": "Clé publique des laissez-passer du serveur Flux (écrite par la publication)."}, f, indent=2)
+        f.write("\n")
+    print(f"Clé des laissez-passer ajoutée au code livré (kid {k['kid']}).")
 
 
 def requete(methode, chemin, corps=None, type_="application/octet-stream"):

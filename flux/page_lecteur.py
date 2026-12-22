@@ -14,6 +14,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QSlider,
                                QVBoxLayout, QWidget)
 
+from .config import BETA_SANS_BIOMETRIE
 from .page_cameras import CHOIX_NIVEAUX, texte_niveau
 from .sources import Analyseur, est_lien_web, resoudre_lien
 from .taches import Tache
@@ -191,6 +192,7 @@ class PageLecteur(QWidget):
         self.p_expr = Pastille("Expressions", "o_visage")
         lig.addWidget(self.p_visages)
         lig.addWidget(self.p_expr)
+        self.p_expr.setVisible(not BETA_SANS_BIOMETRIE)  # bêta 0.16 : retiré (AI Act)
         lig.addStretch(1)
         col.addLayout(lig)
         lig2 = QHBoxLayout()
@@ -344,7 +346,7 @@ class PageLecteur(QWidget):
         self.lbl_niveau.setText(texte_niveau(self.combo_niveau.currentData(), self.cfg))
 
     def _sync(self, *_):
-        self.o["expressions"] = self.p_expr.isChecked()
+        self.o["expressions"] = self.p_expr.isChecked() and not BETA_SANS_BIOMETRIE
         self.o["visages"] = self.p_visages.isChecked() or self.o["expressions"]
         self.o["plaques"] = self.p_plaques.isChecked()
         self.o["lire_plaques"] = self.o["plaques"]

@@ -1,3 +1,30 @@
+Beta Version 0.16.0 beta (bêta fermée)
++ Nouveau fonctionnement : le PC Flux est un ENREGISTREUR (comme un NVR)
+  - Les comptes ne sont plus sur le PC : un seul compte Flux (créé dans FluxLite 2) sert pour tous les
+    enregistreurs. Il est hébergé sur le serveur Flux, dans l'Union européenne. Les images, elles, ne passent
+    jamais par le serveur.
+  - Premier démarrage : le PC s'inscrit tout seul auprès du serveur Flux et attend son activation par DMS Security
+    (bêta fermée). Il affiche ensuite un CODE DE PRISE DE POSSESSION (page FluxLite), valable 24 h et une seule
+    fois. Celui qui le saisit dans FluxLite devient le DÉTENTEUR. La clé du QR code n'est pas un secret : seul
+    quelqu'un devant l'écran du PC peut lire ce code.
+  - Le détenteur nomme des administrateurs et invite des membres par leur adresse mail, avec des droits au choix :
+    direct, journal et photos, alertes, réglages de la détection, marche/arrêt des caméras, alarme, voir les
+    réglages ; toutes les caméras ou certaines seulement. Il peut transférer la propriété.
+  - Le PC fait respecter ces droits lui-même, avec des laissez-passer signés par le serveur (24 h) et liés à la
+    clé de chaque téléphone. Sans Internet, l'accès sur le WiFi du magasin reste possible pendant 24 h.
+  - Un retrait d'accès ou un changement de droits s'applique en 30 secondes, vidéos ouvertes comprises. Le PC
+    peut aussi bloquer quelqu'un tout de suite, même sans Internet.
+  - Page FluxLite du PC : propriétaire, code de prise de possession, personnes et droits (inviter, modifier,
+    retirer, bloquer), journal des accès (qui a regardé quoi, gardé un an), téléphones connectés,
+    « Réinitialiser la propriété » (revente, compte perdu).
++ Retiré dans la bêta
+  - Reconnaissance des expressions (émotions) et identification des visages : AI Act art. 5.1.f (interdit sur un
+    lieu de travail) et RGPD art. 9. La détection des personnes, véhicules et plaques reste.
+  - Comptes FluxLite sur le PC (anciens comptes, entreprises, mots de passe provisoires) : les accès repartent de
+    zéro avec le nouveau système.
+  - Interface web : elle revient dans une prochaine version. Flux Remote : à mettre à jour (0.17).
++ Obligatoire : FluxLite 2.0 (les versions 1.x reçoivent « Mettez FluxLite à jour »).
+
 Beta Version 0.15.0 alpha
 + Ajouts
   - Mot de passe provisoire lisible : « K7QH-M3PX-W9TD », sans caractère ambigu (ni 0/O, ni 1/I/L). Majuscules,
