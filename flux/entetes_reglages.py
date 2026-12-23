@@ -911,3 +911,38 @@ def entete_kiosque(page):
     b_des.clicked.connect(desactiver)
     maj()
     return w
+
+
+def entete_verrouillage(page):
+    """Code administrateur (verrouillage de l'écran et sortie du kiosque) : état, changer, verrouiller maintenant."""
+    from . import verrou
+    fen = page.fen
+    w, v = _boite()
+    etat = etiquette("")
+    v.addWidget(etat)
+
+    def afficher():
+        try:
+            if verrou.code_defini():
+                etat.setText("Code administrateur défini. Il déverrouille l'écran et permet de quitter le mode kiosque.")
+                etat.setStyleSheet("")
+                b_code.setText("Changer le code administrateur")
+            else:
+                etat.setText("Aucun code administrateur : le verrouillage de l'écran ne peut pas s'activer. Définissez-le.")
+                etat.setStyleSheet(f"color: {C['attention']};")
+                b_code.setText("Définir le code administrateur")
+            b_maintenant.setEnabled(verrou.code_defini())
+        except RuntimeError:
+            pass
+
+    h = Rangee()
+    b_code = Bouton("", "primaire")
+    b_code.clicked.connect(lambda: (verrou.changer_code(fen), afficher()))
+    h.addWidget(b_code)
+    b_maintenant = Bouton("Verrouiller maintenant")
+    b_maintenant.clicked.connect(fen.verrouiller_maintenant)
+    h.addWidget(b_maintenant)
+    h.addStretch(1)
+    v.addLayout(h)
+    afficher()
+    return w

@@ -322,7 +322,7 @@ class Identite:
     def lien_appairage(self, adresses, port, nom, relais="", prise=""):
         """Contenu du QR code : ouvre FluxLite avec l'adresse et la clé déjà remplies.
         relais : adresse d'un relais choisi à la main (vide = celle publiée sur le site, que l'appli lit elle-même).
-        prise : code de prise de possession (PC sans propriétaire) : scanner le QR suffit pour devenir propriétaire."""
+        prise : inutilisé (le code de prise de possession se saisit toujours à la main)."""
         d = {"h": ",".join(adresses), "p": port, "k": self.cle, "n": nom}
         if relais:
             d["r"] = relais
@@ -1427,12 +1427,9 @@ class ServeurFluxLite:
             self.relais.arreter()
 
     def lien(self, adresses, port, avec_prise=False):
-        """avec_prise : seulement pour le QR affiché à l'écran du PC (jamais pour un lien copié ou envoyé)."""
         annoncee = self.relais.adresse_annoncee()
-        prise = ""
-        if avec_prise and not self.enregistreur.detenteur():
-            prise = self.enregistreur.code_prise()[0] or ""
-        return self.identite.lien_appairage(adresses, port, self.nom, texte_adresse(annoncee) if annoncee else "", prise)
+        # le code de prise de possession n'est jamais dans le QR : le propriétaire le saisit en plus (choix DMS Security)
+        return self.identite.lien_appairage(adresses, port, self.nom, texte_adresse(annoncee) if annoncee else "")
 
     def arreter(self):
         self.relais.arreter()

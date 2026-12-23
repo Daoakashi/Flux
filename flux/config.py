@@ -101,7 +101,7 @@ class Reglage:
 
 R = Reglage
 CATEGORIES = [
-    ("apparence", "Apparence"), ("detection", "Détection"), ("basse_lumiere", "Basse lumière"),
+    ("apparence", "Apparence"), ("verrouillage", "Verrouillage de l'écran"), ("detection", "Détection"), ("basse_lumiere", "Basse lumière"),
     ("visages", "Visages et reconnaissance"), ("confidentialite", "Confidentialité (flou des têtes)"),
     ("plaques", "Plaques"), ("frequentation", "Fréquentation (heatmap)"), ("base", "Base de données"),
     ("ivs", "IVS et alarme sonore"), ("alertes", "Alertes et mail"), ("notifications", "Notifications (téléphone)"),
@@ -145,6 +145,12 @@ SCHEMA = [
        ("1.1", "110 %"), ("1.25", "125 %"), ("1.5", "150 %"), ("1.75", "175 %"), ("2", "200 %")]),
     R("apparence.ecran_demarrage", "apparence", "Écran de démarrage", "bool", True),
     R("apparence.opacite", "apparence", "Opacité de la fenêtre", "int", 100, "", None, 70, 100, 1, " %", True),
+    R("verrouillage.actif", "verrouillage", "Verrouiller l'écran quand personne ne s'en sert", "bool", True,
+      "Après le délai ci-dessous sans souris ni clavier, Flux se verrouille : plus rien n'est modifiable sans le code "
+      "administrateur (le même que pour quitter le mode kiosque). Ctrl+L verrouille tout de suite."),
+    R("verrouillage.delai", "verrouillage", "Délai avant verrouillage", "int", 10, "", None, 1, 240, 1, " min"),
+    R("verrouillage.cameras_visibles", "verrouillage", "Caméras visibles pendant le verrouillage", "bool", True,
+      "Les images restent à l'écran (poste de surveillance), mais rien ne réagit. Décoché : écran masqué."),
     R("clavier.mode", "apparence", "Clavier visuel", "choix", "non",
       "Un clavier à l'écran, utilisable à la souris ou au doigt : pratique en mode kiosque, sur un poste sans clavier "
       "ou avec un écran tactile. « Sur demande » : un petit bouton Clavier apparaît quand vous cliquez dans un champ "

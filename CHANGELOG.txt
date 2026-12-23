@@ -5,10 +5,13 @@ Beta Version 0.16.1 beta (bêta fermée)
     alertes, pilotage. Un retrait d'accès coupe la session.
   - Un PC sans propriétaire peut être réclamé depuis la page web (code affiché sur le PC) ; une invitation reçue
     s'accepte d'un clic.
-+ Devenir propriétaire : scanner le QR code avec FluxLite suffit. Tant que le PC n'a pas de propriétaire, le QR code
-  contient le code de prise de possession : ne le montrez qu'au futur propriétaire. Le lien copié pour Flux Remote,
-  lui, ne le contient jamais.
 + La double authentification est recommandée mais n'est plus exigée pour inviter ou gérer les accès.
++ Verrouillage de l'écran (Réglages › Verrouillage de l'écran)
+  - Après 10 minutes sans souris ni clavier (délai réglable, désactivable), Flux se verrouille : plus aucun clic ni
+    raccourci n'agit, et Flux ne peut pas être fermé, tant que le code administrateur n'est pas saisi.
+  - Les caméras restent visibles derrière (réglable : écran masqué). Ctrl+L verrouille tout de suite.
+  - Code administrateur : le même que pour quitter le mode kiosque, changeable dans les réglages (le code du kiosque
+    est repris s'il existe). Jamais enregistré en clair ; 5 erreurs imposent une attente, notée dans le journal.
 
 Beta Version 0.16.0 beta (bêta fermée)
 + Nouveau fonctionnement : le PC Flux est un ENREGISTREUR (comme un NVR)

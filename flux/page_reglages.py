@@ -501,6 +501,9 @@ class PageReglages(QWidget):
         if cat == "stockage":
             from .entetes_reglages import entete_stockage
             return entete_stockage(self)
+        if cat == "verrouillage":
+            from .entetes_reglages import entete_verrouillage
+            return entete_verrouillage(self)
         if cat == "kiosque":
             from .entetes_reglages import entete_kiosque
             return entete_kiosque(self)

@@ -31,6 +31,7 @@ from .widgets import Bouton, BoutonNav, Logo, Toasts, etiquette
 from .feedback import CREDITS_IA
 from . import vision
 from . import kiosque
+from . import verrou
 
 PAGES = [("cameras", "Caméras", "cameras"), ("lecteur", "Lecteur", "lecteur"), ("personnes", "Personnes", "personnes"),
          ("journal", "Journal", "journal"), ("frequentation", "Fréquentation", "frequentation"),
@@ -205,7 +206,7 @@ class DialogueKiosque(QDialog):
         self.code.setFocus()
 
     def _ok(self):
-        if kiosque.verifier(self.code.text()):
+        if verrou.verifier(self.code.text()):  # même code que le verrouillage de l'écran
             self.accept()
             return
         self.essais += 1
@@ -506,6 +507,12 @@ class FenetrePrincipale(QMainWindow):
         self.setWindowOpacity(cfg.get("apparence.opacite") / 100)
         cfg.abonner(self._reglage_change)
         self._raccourcis()
+        # verrouillage de l'écran après inactivité (code administrateur, le même que pour le kiosque)
+        self.verrou = verrou.Verrou(self)
+        if cfg.get("verrouillage.actif") and not verrou.code_defini():
+            QTimer.singleShot(4000, lambda: self.toast(
+                "Verrouillage de l'écran inactif : définissez le code administrateur (Réglages › Verrouillage de l'écran).",
+                "info"))
         self._timer = QTimer(self)
         self._timer.setInterval(30)
         self._timer.timeout.connect(self._rafraichir)
@@ -698,7 +705,8 @@ class FenetrePrincipale(QMainWindow):
                        ("F11", self._basculer_plein_ecran),
                        ("Ctrl+B", lambda: self.cfg.set("apparence.panneau_options",
                                                        not self.cfg.get("apparence.panneau_options"))),
-                       ("Ctrl+F", lambda: (self.aller("personnes"), self.page_personnes.recherche.setFocus()))):
+                       ("Ctrl+F", lambda: (self.aller("personnes"), self.page_personnes.recherche.setFocus())),
+                       ("Ctrl+L", self.verrouiller_maintenant)):
             QShortcut(QKeySequence(seq), self, activated=f)
         for i, (cle, _, _) in enumerate(PAGES):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, activated=lambda k=cle: self.aller(k))
@@ -783,8 +791,8 @@ class FenetrePrincipale(QMainWindow):
 
     def quitter_kiosque(self):
         """Ctrl+Alt+Maj+Q : demande le code administrateur, puis quitte le mode kiosque."""
-        if not kiosque.code_defini():
-            self.toast("Aucun code administrateur : relancez « sudo bash kiosque.sh code ».", "erreur")
+        if not verrou.code_defini():
+            self.toast("Aucun code administrateur : Réglages › Verrouillage de l'écran, ou « sudo bash kiosque.sh code ».", "erreur")
             return
         d = DialogueKiosque(self)
         if d.exec() != QDialog.DialogCode.Accepted:
@@ -1321,7 +1329,21 @@ class FenetrePrincipale(QMainWindow):
             self.envoyer_journal(auto=True)
 
     # --- fermeture ------------------------------------------------------------------------------
+    def verrouiller_maintenant(self):
+        """Ctrl+L : verrouille tout de suite (code administrateur nécessaire)."""
+        v = getattr(self, "verrou", None)
+        if v is None:
+            return
+        if not verrou.code_defini():
+            self.toast("Définissez d'abord le code administrateur : Réglages › Verrouillage de l'écran.", "erreur")
+            return
+        v.verrouiller()
+
     def closeEvent(self, e):
+        v = getattr(self, "verrou", None)
+        if v is not None and v.verrouille and not self._sortie_kiosque:
+            e.ignore()  # fermer Flux arrêterait la surveillance : déverrouillez d'abord
+            return
         if self.kiosque and not self._sortie_kiosque:
             e.ignore()
             self.showFullScreen()
