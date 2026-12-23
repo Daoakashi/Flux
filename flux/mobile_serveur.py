@@ -57,11 +57,6 @@ RE_MAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}$")
 
 # Interface web (navigateur) : https://<adresse du PC>:<port>/
 DOSSIER_WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
-PAGE_WEB_016 = ("<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
-                "<title>Flux</title><body style='font-family:system-ui;max-width:520px;margin:15vh auto;padding:0 20px'>"
-                "<h1>Flux 0.16 (bêta fermée)</h1><p>Ce PC est maintenant un enregistreur : les comptes sont gérés par "
-                "le serveur Flux et l'accès se fait avec l'appli <b>FluxLite 2</b>.</p><p>L'interface web reviendra "
-                "dans une prochaine version.</p></body>")
 FICHIERS_WEB = {"": ("index.html", "text/html; charset=utf-8"),
                 "app.js": ("app.js", "text/javascript; charset=utf-8"),
                 "app.css": ("app.css", "text/css; charset=utf-8"),
@@ -324,12 +319,15 @@ class Identite:
             prive = serialization.load_pem_private_key(f.read(), password=None)
         return prive.sign(donnees, ec.ECDSA(hashes.SHA256()))
 
-    def lien_appairage(self, adresses, port, nom, relais=""):
+    def lien_appairage(self, adresses, port, nom, relais="", prise=""):
         """Contenu du QR code : ouvre FluxLite avec l'adresse et la clé déjà remplies.
-        relais : adresse d'un relais choisi à la main (vide = celle publiée sur le site, que l'appli lit elle-même)."""
+        relais : adresse d'un relais choisi à la main (vide = celle publiée sur le site, que l'appli lit elle-même).
+        prise : code de prise de possession (PC sans propriétaire) : scanner le QR suffit pour devenir propriétaire."""
         d = {"h": ",".join(adresses), "p": port, "k": self.cle, "n": nom}
         if relais:
             d["r"] = relais
+        if prise:
+            d["c"] = prise
         return f"fluxlite://appairer?{urllib.parse.urlencode(d)}"
 
 
@@ -1428,9 +1426,13 @@ class ServeurFluxLite:
         else:
             self.relais.arreter()
 
-    def lien(self, adresses, port):
+    def lien(self, adresses, port, avec_prise=False):
+        """avec_prise : seulement pour le QR affiché à l'écran du PC (jamais pour un lien copié ou envoyé)."""
         annoncee = self.relais.adresse_annoncee()
-        return self.identite.lien_appairage(adresses, port, self.nom, texte_adresse(annoncee) if annoncee else "")
+        prise = ""
+        if avec_prise and not self.enregistreur.detenteur():
+            prise = self.enregistreur.code_prise()[0] or ""
+        return self.identite.lien_appairage(adresses, port, self.nom, texte_adresse(annoncee) if annoncee else "", prise)
 
     def arreter(self):
         self.relais.arreter()
@@ -1756,9 +1758,6 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         self.end_headers()
 
     def page_web(self, fichier):
-        if fichier in ("", "index.html"):
-            return self._envoyer(200, PAGE_WEB_016.encode(), "text/html; charset=utf-8", ENTETES_WEB)
-        return self.erreur(404, "L'interface web revient dans une prochaine version : utilisez FluxLite 2.")
         if not self.appli.r("web", True):
             return self.erreur(404, "L'interface web est désactivée sur ce PC (Réglages › FluxLite).")
         nom, type_ = FICHIERS_WEB[fichier]
@@ -1858,7 +1857,9 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                    "conservation_journal": int(a.r("conservation_journal", 7)),
                    # relais choisi à la main (vide = celui du site) : l'appli le retient pour l'accès hors WiFi
                    "relais": texte_adresse(a.relais.adresse_annoncee()) if a.r("relais", True) else "",
-                   "relais_actif": bool(a.r("relais", True)), "web": False})
+                   "relais_actif": bool(a.r("relais", True)), "web": bool(a.r("web", True)),
+                   "central": a.adresse_central() or "",
+                   "proprietaire": bool(a.enregistreur.detenteur()) if a.enregistreur else False})
 
     # --- connexion (Flux 0.16 : laissez-passer du serveur principal) -----------------------------------
     def refus_ancienne_appli(self):

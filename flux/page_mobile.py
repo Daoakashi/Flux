@@ -593,9 +593,6 @@ class PageFluxLite(QWidget):
         gv.addLayout(hw)
         self.lbl_pare_feu = etiquette("", "aide")
         gv.addWidget(self.lbl_pare_feu)
-        # Flux 0.16 : l'interface web revient dans une prochaine version (les comptes sont sur le serveur Flux)
-        for w_ in self._widgets_web + [self.lbl_web, self.b_web_ouvrir, self.b_web_copier]:
-            w_.hide()
         gv.addSpacing(6)
         ligne = QHBoxLayout()
         s = QLabel("ACCÈS HORS WIFI")
@@ -826,7 +823,8 @@ class PageFluxLite(QWidget):
         port = self.cfg.get("fluxlite.port")
         adresses = ms.adresses_locales()
         self.lbl_cle.setText(self.serveur.identite.cle_affichee)
-        self.qr.definir(self.serveur.lien(adresses, port))
+        self._qr_prise = self.serveur.enregistreur.code_prise()[0] if not self.serveur.enregistreur.detenteur() else None
+        self.qr.definir(self.serveur.lien(adresses, port, avec_prise=True))
         nom_local = self.serveur.nom_local() if self.serveur.en_marche() else ""
         self.lbl_adresses.setText(f"Nom : {self.serveur.nom}\n\nAdresse sur ce réseau :\n"
                                   + "\n".join(f"{a}:{port}" for a in adresses)
@@ -908,12 +906,16 @@ class PageFluxLite(QWidget):
             lignes.append("Hors ligne : les accès connus restent valables 24 h au plus.")
         self.lbl_enreg.setText("\n".join(lignes))
         code, expire = e.code_prise()
+        if getattr(self, "_qr_prise", None) != (None if det else code):
+            self._rafraichir_identite()          # le QR porte le code tant qu'il n'y a pas de propriétaire
         self.carte_code.setVisible(not det)
         if not det:
             self.lbl_code.setText(code or "…")
             self.lbl_code_aide.setText(
-                ("Dans FluxLite 2 : « Ajouter un enregistreur », scannez le QR code à gauche, puis saisissez ce code. "
-                 f"Valable une seule fois, jusqu'au {date_courte(expire)}. Ne le montrez qu'au futur propriétaire."
+                ("Dans FluxLite 2 : « Ajouter un enregistreur » et scannez le QR code : vous devenez propriétaire, "
+                 "rien à saisir. Ce code (aussi dans le QR) sert si vous l'ajoutez à la main ou depuis l'interface web. "
+                 f"Valable une seule fois, jusqu'au {date_courte(expire)}. Tant que ce PC n'a pas de propriétaire, "
+                 "ne montrez le QR code qu'au futur propriétaire."
                  if code else "Le code s'affiche dès que ce PC joint le serveur Flux."))
         self.b_inviter.setEnabled(bool(det))
 

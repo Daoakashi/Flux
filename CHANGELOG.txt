@@ -1,3 +1,15 @@
+Beta Version 0.16.1 beta (bêta fermée)
++ L'interface web revient (https://flux.local)
+  - Connexion avec votre compte Flux, le même que dans FluxLite (option « Se souvenir de moi »).
+  - Les droits donnés par le propriétaire s'appliquent aussi dans le navigateur : caméras autorisées, direct,
+    alertes, pilotage. Un retrait d'accès coupe la session.
+  - Un PC sans propriétaire peut être réclamé depuis la page web (code affiché sur le PC) ; une invitation reçue
+    s'accepte d'un clic.
++ Devenir propriétaire : scanner le QR code avec FluxLite suffit. Tant que le PC n'a pas de propriétaire, le QR code
+  contient le code de prise de possession : ne le montrez qu'au futur propriétaire. Le lien copié pour Flux Remote,
+  lui, ne le contient jamais.
++ La double authentification est recommandée mais n'est plus exigée pour inviter ou gérer les accès.
+
 Beta Version 0.16.0 beta (bêta fermée)
 + Nouveau fonctionnement : le PC Flux est un ENREGISTREUR (comme un NVR)
   - Les comptes ne sont plus sur le PC : un seul compte Flux (créé dans FluxLite 2) sert pour tous les

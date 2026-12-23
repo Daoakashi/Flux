@@ -360,7 +360,7 @@ class Enregistreur:
         """Vérifie un laissez-passer et la preuve de l'appareil. Renvoie le « compte » (droits compris)."""
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric import ec, utils
         with self._verrou:
             echeance = self._defis.pop(str(defi or ""), 0)
         if echeance < time.time():
@@ -381,14 +381,24 @@ class Enregistreur:
         if b64url(hashlib.sha256(brut).digest()) != lp.get("cnf"):
             raise ErreurEnregistreur("ce laissez-passer appartient à un autre appareil", 403)
         try:
-            cle.verify(base64.b64decode(str(signature or "")), f"fluxlite-acces:{defi}:{self.identite.cle}".encode(),
-                       ec.ECDSA(hashes.SHA256()))
+            sig = base64.b64decode(str(signature or ""))
+            message = f"fluxlite-acces:{defi}:{self.identite.cle}".encode()
+            try:
+                cle.verify(sig, message, ec.ECDSA(hashes.SHA256()))       # FluxLite : DER
+            except (InvalidSignature, ValueError):
+                if len(sig) != 64:
+                    raise
+                # navigateur (WebCrypto) : signature brute r||s
+                cle.verify(utils.encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")),
+                           message, ec.ECDSA(hashes.SHA256()))
         except (InvalidSignature, ValueError, TypeError):
             raise ErreurEnregistreur("preuve de l'appareil invalide", 403) from None
         sub = int(lp.get("sub", 0))
         if sub in self.bloques:
             raise ErreurEnregistreur("accès bloqué sur ce PC", 403, "revoque")
         compte = self.compte_depuis(lp)
+        if not self.detenteur():
+            self.reveiller()     # propriétaire tout neuf (laissez-passer plus récent que la liste) : synchroniser tout de suite
         a = self.acces
         # Liste d'accès fraîche : elle fait foi (retrait, nouvelle version des droits)… sauf si le laissez-passer est
         # plus récent qu'elle (membre invité il y a moins de 30 s : le serveur ne délivre plus rien après un retrait)

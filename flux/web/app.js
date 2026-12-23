@@ -1,17 +1,15 @@
 /* Interface web de Flux : servie par le serveur FluxLite du PC (https://<adresse du PC>:<port>/).
  *
- * Mêmes comptes, mêmes caméras et mêmes droits que l'application FluxLite.
+ * Même compte Flux, mêmes caméras et mêmes droits que l'application FluxLite 2 (Flux 0.16).
  *
- * Ce PC (« ici ») : la session est gardée dans un cookie HttpOnly posé par le serveur, que ce code ne voit jamais.
- * Chaque requête qui modifie quelque chose porte l'en-tête « X-Flux: web », qu'un autre site ne peut pas ajouter.
- *
- * Autres PC Flux (un directeur qui suit plusieurs établissements) : le navigateur les appelle lui-même, avec une
- * session propre à chacun (jeton « Bearer », gardé dans ce navigateur et lié au compte connecté ici). Chaque
- * serveur garde ses propres comptes et ses propres droits. Aucune bibliothèque externe, rien ne part sur Internet.
+ * Connexion : le compte est sur le serveur Flux (Flux Central). Ce navigateur se crée une clé ECDSA non exportable,
+ * obtient du serveur un laissez-passer lié à cette clé, puis ouvre une session sur le PC en signant un défi. Le PC
+ * vérifie tout lui-même et applique les droits donnés par le propriétaire. Aucune bibliothèque externe ; seuls le
+ * compte et le laissez-passer passent par le serveur Flux, jamais les images.
  */
 "use strict";
 (() => {
-  const VERSION_WEB = "2.2";
+  const VERSION_WEB = "3.0";
   const API = "api/v1/";
   const NOMS_NIVEAUX = { alerte: "Alerte", action: "Action", video: "Vidéo" };
   const FEEDBACK_MAIL = "dms.security.list@gmail.com";
@@ -108,57 +106,56 @@
     ecrire(cle, v) { try { localStorage.setItem(cle, JSON.stringify(v)); } catch { /* ignoré */ } },
   };
 
-  // --- échanges avec les PC Flux ---------------------------------------------------------------------------------
+  // --- échanges avec le PC Flux ------------------------------------------------------------------------------------
   class ErreurApi extends Error {
     constructor(message, code, donnees) { super(message); this.code = code; this.donnees = donnees || {}; }
   }
 
-  const ICI = { id: "ici", local: true, url: "", nom: "", affiche: true, cameras: [], en_ligne: true };
-  const srvIci = () => etat.serveurs.find((s) => s.local) || ICI;
-  const srvPar = (id) => etat.serveurs.find((s) => s.id === id);
-  const affiches = () => etat.serveurs.filter((s) => s.affiche && (s.local || s.jeton));
-  const plusieurs = () => affiches().length > 1;
+  // Un seul PC : celui qui sert cette page. Session « Bearer » ouverte avec un laissez-passer du serveur Flux.
+  const ICI = { id: "ici", local: true, url: "", nom: "", affiche: true, cameras: [], en_ligne: true, jeton: null };
+  const srvIci = () => ICI;
+  const srvPar = (id) => (id === ICI.id ? ICI : null);
+  const affiches = () => [ICI];
+  const plusieurs = () => false;
 
-  function base(srv) { return srv && !srv.local ? `${srv.url}/${API}` : API; }
+  function base() { return API; }
 
-  function entetes(srv, json) {
-    const e = srv && !srv.local ? { Authorization: `Bearer ${srv.jeton}` } : { "X-Flux": "web" };
+  function entetes(_srv, json) {
+    const e = ICI.jeton ? { Authorization: `Bearer ${ICI.jeton}` } : {};
     if (json) e["Content-Type"] = "application/json";
     return e;
   }
 
-  async function api(chemin, { methode = "GET", corps, srv = null, sansJeton = false } = {}) {
-    const distant = srv && !srv.local;
-    const h = distant && sansJeton ? {} : entetes(srv, corps !== undefined);
-    if (distant && sansJeton && corps !== undefined) h["Content-Type"] = "application/json";
+  async function api(chemin, { methode = "GET", corps, sansJeton = false, deuxieme = false } = {}) {
+    const h = sansJeton ? {} : entetes(null, false);
+    if (corps !== undefined) h["Content-Type"] = "application/json";
     let r;
     try {
-      r = await fetch(base(srv) + chemin, { method: methode, headers: h, cache: "no-store",
-        credentials: distant ? "omit" : "same-origin", body: corps !== undefined ? JSON.stringify(corps) : undefined });
+      r = await fetch(API + chemin, { method: methode, headers: h, cache: "no-store", credentials: "omit",
+        body: corps !== undefined ? JSON.stringify(corps) : undefined });
     } catch {
-      throw new ErreurApi(distant
-        ? `« ${srv.nom || srv.url} » ne répond pas. S'il est allumé, ouvrez une fois son adresse dans un onglet pour accepter son certificat.`
-        : "Le PC Flux ne répond pas. Vérifiez qu'il est allumé et sur le même réseau.", 0);
+      throw new ErreurApi("Le PC Flux ne répond pas. Vérifiez qu'il est allumé et sur le même réseau.", 0);
     }
     let d = null;
     try { d = await r.json(); } catch { /* réponse vide */ }
-    if (r.status === 401 && chemin !== "connexion") {
-      if (!srv || srv.local) { if (etat.compte) sessionPerdue(d && d.erreur); }
-      else if (srv.jeton) sessionDistantePerdue(srv);
+    if (r.status === 401 && !sansJeton && etat.compte) {
+      // session de ce PC expirée : nouveau laissez-passer, une seule fois, puis on rejoue la requête
+      if (!deuxieme && await renouvelerSession()) return api(chemin, { methode, corps, deuxieme: true });
+      sessionPerdue(d && d.erreur);
     }
     if (!r.ok) throw new ErreurApi(d && d.erreur || `Erreur ${r.status}`, r.status, d);
     return d;
   }
 
-  // Images d'un autre PC Flux : le navigateur ne peut pas ajouter le jeton à une balise <img>, on passe par fetch
-  async function urlImage(srv, chemin) {
-    if (srv.local) return `${API}${chemin}`;
-    const r = await fetch(base(srv) + chemin, { headers: entetes(srv), credentials: "omit", cache: "no-store" });
+  // Images : le navigateur ne peut pas ajouter le jeton à une balise <img>, on passe par fetch
+  async function urlImage(_srv, chemin, deuxieme = false) {
+    const r = await fetch(API + chemin, { headers: entetes(), credentials: "omit", cache: "no-store" });
+    if (r.status === 401 && !deuxieme && await renouvelerSession()) return urlImage(_srv, chemin, true);
     if (!r.ok) throw new Error(String(r.status));
     return URL.createObjectURL(await r.blob());
   }
 
-  // Vidéo en direct (MJPEG) d'un autre PC Flux : lecture du flux et découpage des images JPEG
+  // Vidéo en direct (MJPEG) : lecture du flux avec le jeton et découpage des images JPEG
   function lireDirectDistant(srv, chemin, img, surErreur) {
     const ctrl = new AbortController();
     const SEP = new TextEncoder().encode("\r\n\r\n");
@@ -288,17 +285,20 @@
   // ===============================================================================================================
   async function demarrer() {
     try {
-      etat.info = await api("info");
+      etat.info = await api("info", { sansJeton: true });
     } catch (e) {
       return afficherErreurDemarrage(e.message);
     }
     document.title = etat.info.nom ? `${etat.info.nom} — Flux` : "Flux";
+    if (!etat.info.central) return afficherErreurDemarrage("Ce PC Flux n'est relié à aucun serveur Flux : vérifiez sa connexion à Internet.");
+    if (!central.jeton) return ecranConnexion();
     try {
-      etat.compte = await api("compte");
-    } catch {
-      etat.compte = null;
+      await entrerSurCePc();
+    } catch (e) {
+      if (e.code === 401 && e.donnees?.code === "session") return ecranConnexion("Session expirée : reconnectez-vous.", "info");
+      if (e.etape) return e.etape();
+      ecranConnexion(e.message);
     }
-    if (etat.compte) entrer(); else ecranConnexion();
   }
 
   function afficherErreurDemarrage(message) {
@@ -318,329 +318,222 @@
   }
 
   // ===============================================================================================================
-  // Connexion, inscription, conditions d'utilisation
+  // Compte Flux (serveur Flux Central) et clé de ce navigateur
+  // ===============================================================================================================
+  // Comme FluxLite : le compte est sur le serveur Flux ; ce PC n'accepte qu'un laissez-passer signé par le serveur,
+  // lié à la clé de CE navigateur (créée ici, impossible à copier), plus une preuve signée avec elle.
+  const CLE_CENTRAL = "flux.central.jeton";
+  // « Se souvenir de moi » : jeton gardé dans le navigateur ; sinon, seulement pour cet onglet (et 12 h au plus)
+  const central = {
+    souvenir: true,
+    get jeton() {
+      try { return sessionStorage.getItem(CLE_CENTRAL) || stock.lire(CLE_CENTRAL, null); } catch { return stock.lire(CLE_CENTRAL, null); }
+    },
+    set jeton(v) {
+      try { sessionStorage.removeItem(CLE_CENTRAL); localStorage.removeItem(CLE_CENTRAL); } catch { /* ignoré */ }
+      if (!v) return;
+      if (this.souvenir) stock.ecrire(CLE_CENTRAL, v);
+      else { try { sessionStorage.setItem(CLE_CENTRAL, v); } catch { /* ignoré */ } }
+    },
+    compte: null,
+    machine: null,
+  };
+
+  async function apiCentral(chemin, { methode = "GET", corps, jeton = true } = {}) {
+    const h = { "X-Flux-Client": `web/${VERSION_WEB}` };
+    if (corps !== undefined) h["Content-Type"] = "application/json";
+    if (jeton && central.jeton) h.Authorization = `Bearer ${central.jeton}`;
+    let r;
+    try {
+      r = await fetch(`${etat.info.central.replace(/\/+$/, "")}/api/app/${chemin}`, { method: methode, headers: h, cache: "no-store",
+        credentials: "omit", body: corps !== undefined ? JSON.stringify(corps) : undefined });
+    } catch {
+      throw new ErreurApi("Le serveur Flux est injoignable : vérifiez la connexion à Internet.", 0);
+    }
+    let d = null;
+    try { d = await r.json(); } catch { /* réponse vide */ }
+    if (r.status === 401 && d?.code === "session") central.jeton = null;
+    if (!r.ok) throw new ErreurApi(d?.erreur || `Erreur ${r.status}`, r.status, d);
+    return d;
+  }
+
+  // Clé ECDSA P-256 de ce navigateur : non exportable, gardée dans IndexedDB (le navigateur seul peut s'en servir)
+  const b64 = (octets) => btoa(String.fromCharCode(...new Uint8Array(octets)));
+  function baseCles() {
+    return new Promise((ok, ko) => {
+      const r = indexedDB.open("flux-web", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("cles");
+      r.onsuccess = () => ok(r.result);
+      r.onerror = () => ko(r.error);
+    });
+  }
+  async function cleNavigateur() {
+    if (!crypto.subtle) throw new ErreurApi("Ce navigateur refuse la cryptographie sur cette page : ouvrez-la en https.", 0);
+    let db = null;
+    try { db = await baseCles(); } catch { /* navigation privée : clé pour cette visite seulement */ }
+    const lire = () => new Promise((ok) => {
+      if (!db) return ok(null);
+      const r = db.transaction("cles").objectStore("cles").get("appareil");
+      r.onsuccess = () => ok(r.result || null);
+      r.onerror = () => ok(null);
+    });
+    let paire = await lire();
+    if (!paire && cleNavigateur.memoire) paire = cleNavigateur.memoire;
+    if (!paire) {
+      paire = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+      cleNavigateur.memoire = paire;
+      if (db) await new Promise((ok) => {
+        const t = db.transaction("cles", "readwrite");
+        t.objectStore("cles").put(paire, "appareil");
+        t.oncomplete = ok; t.onerror = ok;
+      });
+    }
+    return { paire, spki: b64(await crypto.subtle.exportKey("spki", paire.publicKey)) };
+  }
+
+  // Ouvre la session sur ce PC : laissez-passer du serveur + preuve signée par la clé du navigateur
+  async function ouvrirSessionFlux() {
+    const { paire, spki } = await cleNavigateur();
+    const lp = await apiCentral(`machines/${central.machine.id}/laissez_passer`, { methode: "POST", corps: {} });
+    const { defi } = await api("defi", { sansJeton: true });
+    const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, paire.privateKey,
+      new TextEncoder().encode(`fluxlite-acces:${defi}:${etat.info.cle}`));
+    const d = await api("connexion", { methode: "POST", sansJeton: true, corps: {
+      laissez_passer: lp.laissez_passer, cle_appareil: spki, defi, signature: b64(signature),
+      appareil: appareil(), version_app: `web-${VERSION_WEB}` } });
+    srvIci().jeton = d.jeton;
+    return d.compte;
+  }
+
+  /** Après la connexion au compte : trouve ce PC dans les enregistreurs du compte, puis ouvre la session. */
+  async function entrerSurCePc() {
+    const moi = await apiCentral("moi");
+    central.compte = moi.compte;
+    central.machine = moi.machines.find((m) => m.cle === etat.info.cle) || null;
+    if (!central.machine) {
+      const invitation = moi.invitations.find((i) => i.machine_cle === etat.info.cle) || null;
+      const erreur = new ErreurApi("", 403);
+      erreur.etape = () => ecranSansAcces(invitation);
+      throw erreur;
+    }
+    const profil = await ouvrirSessionFlux();
+    etat.compte = { ...profil, prenom: moi.compte.prenom, nom: moi.compte.nom, mail: moi.compte.email,
+      deux_facteurs: moi.compte.deux_facteurs };
+    entrer();
+  }
+
+  // Session de ce PC expirée (ou droits changés) : un nouveau laissez-passer, sans redemander le mot de passe
+  let renouvellement = null;
+  function renouvelerSession() {
+    if (!renouvellement) {
+      renouvellement = ouvrirSessionFlux().then((profil) => {
+        if (etat.compte) Object.assign(etat.compte, profil);
+        return true;
+      }, () => false).finally(() => { setTimeout(() => { renouvellement = null; }, 2000); });
+    }
+    return renouvellement;
+  }
+
+  // ===============================================================================================================
+  // Connexion au compte Flux
   // ===============================================================================================================
   function ecranConnexion(message = "", genre = "erreur", mail = "") {
     etat.compte = null;
-    const info = etat.info;
     const msg = el("div", { class: `msg ${genre}`, role: "alert", hidden: !message, texte: message });
     const champMail = el("input", { type: "email", id: "mail", autocomplete: "username", required: true, value: mail,
       inputmode: "email", autocapitalize: "none", spellcheck: false });
     const champMdp = el("input", { type: "password", id: "mdp", autocomplete: "current-password", required: true });
+    const champCode = el("input", { id: "code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 12, spellcheck: false });
+    const zoneCode = el("div", { class: "champ", hidden: true }, el("label", { for: "code", texte: "Code de double authentification" }),
+      champCode, el("p", { class: "aide", texte: "Code à 6 chiffres de votre appli d'authentification, ou un code de secours." }));
+    const caseSouvenir = el("input", { type: "checkbox", id: "souvenir", checked: true });
     const bouton = el("button", { class: "btn principal large", type: "submit", texte: "Se connecter" });
-    const souvenir = el("input", { type: "checkbox", id: "souvenir" });
-    try { souvenir.checked = localStorage.getItem("flux.souvenir") === "1"; } catch { /* stockage indisponible */ }
-
-    async function envoyer(e) {
+    const form = el("form", { class: "boite", onsubmit: async (e) => {
       e.preventDefault();
-      bouton.disabled = true;
-      bouton.replaceChildren(el("span", { class: "roue petite" }), " Connexion…");
       msg.hidden = true;
+      bouton.disabled = true;
       try {
-        try { localStorage.setItem("flux.souvenir", souvenir.checked ? "1" : "0"); } catch { /* stockage indisponible */ }
-        const d = await connexionComplete({ mail: champMail.value.trim(), mot_de_passe: champMdp.value, web: true,
-          rester_connecte: souvenir.checked, appareil: appareil(), version_app: `Web ${VERSION_WEB}` });
-        etat.compte = d.compte;
-        entrer();
-      } catch (err) {
-        msg.className = `msg ${["attente", "annule"].includes(err.donnees.statut) ? "info" : "erreur"}`;
-        msg.textContent = err.message;
+        const { spki } = await cleNavigateur();
+        central.souvenir = caseSouvenir.checked;
+        const d = await apiCentral("connexion", { methode: "POST", jeton: false, corps: {
+          email: champMail.value.trim(), mot_de_passe: champMdp.value, code: zoneCode.hidden ? undefined : champCode.value.trim(),
+          appareil: appareil(), cle_appareil: spki, souvenir: caseSouvenir.checked } });
+        if (d.etape === "deux_facteurs") {
+          zoneCode.hidden = false; champCode.focus();
+          return;
+        }
+        central.jeton = d.jeton;
+        await entrerSurCePc();
+      } catch (ex) {
+        if (ex.etape) return ex.etape();
+        msg.className = "msg erreur"; msg.textContent = ex.code === 403 && ex.donnees?.code === "a_verifier"
+          ? `${ex.message} Confirmez-la dans l'appli FluxLite.` : ex.message;
         msg.hidden = false;
-        champMdp.value = "";
-        champMdp.focus();
-        bouton.disabled = false;
-        bouton.textContent = "Se connecter";
-      }
-    }
-
-    monter(el("div", { class: "ecran-connexion" },
-      el("form", { class: "boite", onsubmit: envoyer },
-        marque(info.nom || "Flux", "Interface web · connexion"),
-        msg,
-        el("div", { class: "champ" }, el("label", { for: "mail", texte: "Adresse mail" }), champMail),
-        el("div", { class: "champ" }, el("label", { for: "mdp", texte: "Mot de passe" }), champMdp),
-        el("label", { class: "case", style: "margin-top:-4px" }, souvenir,
-          "Se souvenir de moi sur cet appareil (sinon la session se ferme après 12 h)"),
-        bouton,
-        info.mot_de_passe_oublie
-          ? el("div", { class: "lien-bas", style: "margin-top:10px" },
-            el("button", { type: "button", texte: "Mot de passe oublié ?", onclick: () => ecranOubli(champMail.value.trim()) }))
-          : el("div", { class: "lien-bas", style: "margin-top:10px", texte: "Mot de passe oublié : demandez à votre responsable un mot de passe provisoire." }),
-        info.inscription
-          ? el("div", { class: "lien-bas" }, "Pas encore de compte ? ",
-            el("button", { type: "button", texte: "Créer un compte", onclick: () => ecranInscription() }))
-          : el("div", { class: "lien-bas", texte: "Les comptes sont créés par votre responsable." }),
-        el("div", { class: "pied" }, ic("cadenas"), ` Connexion chiffrée avec ce PC · Flux ${info.version_flux || ""}`),
-        el("div", { class: "lien-bas", style: "margin-top:6px" },
-          el("button", { type: "button", texte: "Feedback", onclick: feedback })))));
+      } finally { bouton.disabled = false; }
+    } },
+    marque(etat.info.nom || "Flux", "Interface web · enregistreur Flux"),
+    msg,
+    el("div", { class: "champ" }, el("label", { for: "mail", texte: "Adresse e-mail du compte Flux" }), champMail),
+    el("div", { class: "champ" }, el("label", { for: "mdp", texte: "Mot de passe" }), champMdp),
+    zoneCode,
+    el("label", { for: "souvenir", style: "display:flex;align-items:center;gap:8px;margin:4px 0 14px;cursor:pointer" }, caseSouvenir,
+      el("span", { texte: "Se souvenir de moi" }),
+      el("span", { class: "aide", style: "margin:0", texte: "(sinon : déconnexion à la fermeture de l'onglet)" })),
+    bouton,
+    el("p", { class: "aide", style: "margin-top:14px;text-align:center",
+      texte: "Pas encore de compte ? Créez-le dans l'appli FluxLite. Mot de passe oublié : « Mot de passe oublié » dans FluxLite." }));
+    monter(el("div", { class: "ecran-connexion" }, form));
     (mail ? champMdp : champMail).focus();
   }
 
-  // --- étapes après le mot de passe : mot de passe provisoire à remplacer, double authentification -------------
-  const CAPACITES = ["provisoire", "deux_facteurs"];
-
-  async function connexionComplete(corpsBase, { srv = null, sansJeton = false } = {}) {
-    let corps = { ...corpsBase, capacites: CAPACITES };
-    let erreur2fa = "";
-    let dernier = null;
-    for (;;) {
-      let d;
-      try {
-        d = await api("connexion", { methode: "POST", srv, sansJeton, corps });
-      } catch (err) {
-        // code de double authentification faux : on redemande sans tout recommencer
-        if (corps.deux_facteurs && dernier && err.code === 401) {
-          erreur2fa = err.message; delete corps.deux_facteurs; d = dernier;
-        } else throw err;
-      }
-      if (!d.etape) return d;
-      if (d.etape === "nouveau_mot_de_passe") {
-        const n = await demanderNouveauMdp(d);
-        if (n === null) throw new ErreurApi("Connexion annulée.", 0, { statut: "annule" });
-        corps = { ...corps, nouveau_mot_de_passe: n };
-      } else if (d.etape === "deux_facteurs") {
-        dernier = d;
-        const preuve = await demanderDeuxFacteurs(d, corps, { srv, sansJeton }, erreur2fa);
-        if (preuve === null) throw new ErreurApi("Connexion annulée.", 0, { statut: "annule" });
-        erreur2fa = "";
-        corps = { ...corps, deux_facteurs: preuve };
-      } else throw new ErreurApi("Réponse inattendue du serveur : mettez l'interface à jour.", 0, {});
-    }
-  }
-
-  function demanderNouveauMdp(d) {
-    return new Promise((resolve) => {
-      let valeur = null;
-      const msg = el("div", { class: "msg erreur", hidden: true });
-      const n1 = el("input", { type: "password", required: true, minlength: 10, autocomplete: "new-password" });
-      const n2 = el("input", { type: "password", required: true, minlength: 10, autocomplete: "new-password" });
-      const form = el("form", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:460px",
-        onsubmit: (e) => {
-          e.preventDefault();
-          if (n1.value !== n2.value) { msg.textContent = "Les deux mots de passe ne sont pas identiques."; msg.hidden = false; return; }
-          valeur = n1.value; fermer();
-        } },
-        el("h3", { texte: "Choisissez votre mot de passe" }),
-        el("p", { texte: `Vous vous êtes connecté avec un mot de passe provisoire${d.expire_le ? ` (valable jusqu'au ${date(d.expire_le)})` : ""}. Il ne sert qu'une fois : choisissez maintenant le vôtre.` }),
-        msg,
-        el("div", { class: "champ" }, el("label", { texte: "Nouveau mot de passe" }), n1),
-        el("div", { class: "champ" }, el("label", { texte: "Confirmer" }), n2,
-          el("div", { class: "aide", texte: "Au moins 10 caractères, avec au moins une lettre et un chiffre." })),
-        el("div", { class: "boutons" },
-          el("button", { class: "btn fantome", type: "button", texte: "Annuler", onclick: () => fermer() }),
-          el("button", { class: "btn principal", type: "submit", texte: "Continuer" })));
-      const fermer = fenetre(form, () => resolve(valeur));
-      n1.focus();
-    });
-  }
-
-  function demanderDeuxFacteurs(d, corps, { srv, sansJeton }, erreur = "") {
-    const methodes = d.methodes || [];
-    const noms = { totp: "Appli d'authentification", mail: "Code par e-mail", secours: "Code de secours" };
-    // la clé du téléphone ne marche que dans l'appli FluxLite : un navigateur propose les autres moyens
-    const dispo = ["totp", "mail", "secours"].filter((m) => methodes.includes(m));
-    return new Promise((resolve) => {
-      let valeur = null;
-      let methode = dispo[0] || "secours";
-      const msg = el("div", { class: `msg ${erreur ? "erreur" : "info"}`, hidden: !erreur, texte: erreur });
-      const champ = el("input", { autocomplete: "one-time-code", inputmode: "numeric", required: true, maxlength: 12,
-        autocapitalize: "characters", spellcheck: false, style: "font-size:20px;letter-spacing:3px;text-align:center" });
-      const aide = el("div", { class: "aide" });
-      const btnMail = el("button", { class: "btn petit", type: "button", texte: "M'envoyer un code", onclick: async () => {
-        btnMail.disabled = true;
-        try {
-          const r = await api("connexion/code", { methode: "POST", srv, sansJeton, corps: { mail: corps.mail, mot_de_passe: corps.mot_de_passe } });
-          msg.className = "msg ok"; msg.textContent = r.message || `Code envoyé à ${r.mail_masque}.`; msg.hidden = false;
-          champ.focus();
-        } catch (err) { msg.className = "msg erreur"; msg.textContent = err.message; msg.hidden = false; }
-        setTimeout(() => { btnMail.disabled = false; }, 60000);
-      } });
-      const onglets = el("div", { class: "boutons", style: "justify-content:flex-start;flex-wrap:wrap;margin-bottom:12px" });
-      function choisir(m) {
-        methode = m;
-        onglets.replaceChildren(...dispo.map((x) => el("button", { type: "button", class: `btn petit ${x === m ? "principal" : "fantome"}`,
-          texte: noms[x], onclick: () => choisir(x) })));
-        champ.value = "";
-        champ.inputMode = m === "secours" ? "text" : "numeric";
-        champ.placeholder = m === "secours" ? "XXXX-XXXX" : "123456";
-        aide.textContent = m === "totp" ? "Le code à 6 chiffres affiché par Google Authenticator, Microsoft Authenticator…"
-          : m === "mail" ? `Un code à 6 chiffres envoyé à ${d.mail_masque || "votre adresse"}, valable 10 minutes.`
-            : "Un des codes de secours reçus à l'activation. Chacun ne sert qu'une fois.";
-        btnMail.hidden = m !== "mail";
-        champ.focus();
-      }
-      const form = el("form", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:460px",
-        onsubmit: (e) => { e.preventDefault(); valeur = { methode, code: champ.value.trim() }; fermer(); } },
-        el("h3", { texte: "Double authentification" }),
-        el("p", { texte: methodes.includes("cle") && dispo.length < methodes.length
-          ? "Confirmez qu'il s'agit bien de vous. (La clé du téléphone ne fonctionne que dans l'appli FluxLite.)"
-          : "Confirmez qu'il s'agit bien de vous." }),
-        msg, onglets,
-        el("div", { class: "champ" }, champ, aide),
-        el("div", { class: "boutons", style: "justify-content:space-between" }, btnMail,
-          el("span", {}, el("button", { class: "btn fantome", type: "button", texte: "Annuler", onclick: () => fermer() }), " ",
-            el("button", { class: "btn principal", type: "submit", texte: "Vérifier" }))));
-      const fermer = fenetre(form, () => resolve(valeur));
-      choisir(methode);
-    });
-  }
-
-  // --- mot de passe oublié (code par e-mail, si les mails sont réglés sur le PC Flux) ---------------------------
-  function ecranOubli(mail = "") {
-    const msg = el("div", { class: "msg info", role: "alert", hidden: true });
-    const champMail = el("input", { type: "email", id: "o_mail", required: true, value: mail, autocomplete: "username", autocapitalize: "none" });
-    const etape2 = el("div", { hidden: true });
-    const champCode = el("input", { id: "o_code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6 });
-    const n1 = el("input", { id: "o_n1", type: "password", minlength: 10, autocomplete: "new-password" });
-    const n2 = el("input", { id: "o_n2", type: "password", minlength: 10, autocomplete: "new-password" });
-    const bouton = el("button", { class: "btn principal large", type: "submit", texte: "Recevoir un code" });
-    let envoye = false;
-    const montrer = (t, g = "erreur") => { msg.className = `msg ${g}`; msg.textContent = t; msg.hidden = !t; };
-
-    async function envoyer(e) {
-      e.preventDefault();
-      bouton.disabled = true;
-      try {
-        if (!envoye) {
-          const d = await api("mot_de_passe_oublie", { methode: "POST", corps: { mail: champMail.value.trim() } });
-          envoye = true;
-          champMail.readOnly = true;
-          etape2.hidden = false;
-          [champCode, n1, n2].forEach((x) => { x.required = true; });
-          bouton.textContent = "Changer le mot de passe";
-          montrer(d.message, "ok");
-          champCode.focus();
-        } else {
-          if (n1.value !== n2.value) { montrer("Les deux mots de passe ne sont pas identiques."); return; }
-          const d = await api("mot_de_passe_oublie/valider", { methode: "POST",
-            corps: { mail: champMail.value.trim(), code: champCode.value.trim(), nouveau: n1.value } });
-          ecranConnexion(d.message, "ok", champMail.value.trim());
-        }
-      } catch (err) { montrer(err.message); } finally { bouton.disabled = false; }
-    }
-
-    monter(el("div", { class: "ecran-connexion" },
-      el("form", { class: "boite", onsubmit: envoyer },
-        marque(etat.info.nom || "Flux", "Mot de passe oublié"),
-        el("p", { style: "margin:0 0 14px;color:var(--texte2);font-size:14px",
-          texte: "Indiquez l'adresse de votre compte : si elle existe, un code à 6 chiffres y est envoyé (valable 15 minutes)." }),
-        msg,
-        el("div", { class: "champ" }, el("label", { for: "o_mail", texte: "Adresse mail" }), champMail),
-        etape2,
-        bouton,
-        el("div", { class: "lien-bas" }, el("button", { type: "button", texte: "Retour à la connexion",
-          onclick: () => ecranConnexion("", "erreur", champMail.value.trim()) })))));
-    etape2.append(
-      el("div", { class: "champ" }, el("label", { for: "o_code", texte: "Code reçu par e-mail" }), champCode),
-      el("div", { class: "champ" }, el("label", { for: "o_n1", texte: "Nouveau mot de passe" }), n1),
-      el("div", { class: "champ" }, el("label", { for: "o_n2", texte: "Confirmer" }), n2,
-        el("div", { class: "aide", texte: "Au moins 10 caractères, avec au moins une lettre et un chiffre. Vos appareils seront déconnectés ; la double authentification reste active." })));
-    champMail.focus();
-  }
-
-  function texteCgu(i) {
-    const resp = (i.responsable || "").trim() || "l'entreprise qui exploite ce serveur Flux";
-    const contact = (i.contact || "").trim() ? ` à l'adresse ${i.contact.trim()}` : " auprès de ce responsable";
-    const duree = i.conservation_journal || 7;
-    return [
-      ["1. Objet", "L'interface web de Flux, comme l'application FluxLite, permet aux personnes autorisées de consulter en direct les caméras d'un système de vidéosurveillance Flux et d'en recevoir les alertes. Elle ne fonctionne qu'avec un serveur Flux privé ; ce n'est pas un service public."],
-      ["2. Accès et compte", "Votre compte est personnel. Il est validé par le responsable du serveur, qui décide des caméras auxquelles vous avez accès. Vous gardez votre mot de passe secret et signalez sans délai toute utilisation suspecte. Le responsable peut suspendre ou supprimer un compte à tout moment."],
-      ["3. Bon usage des images", "Les images montrent des personnes : ce sont des données personnelles. Vous les consultez uniquement pour la mission de sécurité qui vous est confiée. Il est interdit de les enregistrer, de faire des captures d'écran, de les diffuser ou de les utiliser à d'autres fins. Toute infraction peut entraîner la suppression du compte et engager votre responsabilité."],
-      ["4. Responsable du traitement", `Le responsable du traitement de vos données est ${resp}. Les données sont stockées sur son propre serveur Flux, et non chez l'éditeur du logiciel ni chez un hébergeur tiers.`],
-      ["5. Données vous concernant", "Nom, prénom, adresse mail, société indiquée, empreinte chiffrée du mot de passe (jamais le mot de passe lui-même), date d'acceptation des présentes conditions, et des informations techniques de connexion : navigateur ou modèle de l'appareil, version, adresse IP, dates de connexion. Elles servent à sécuriser l'accès (base légale : exécution du contrat et intérêt légitime de sécurité) et sont conservées tant que le compte existe."],
-      ["6. Alertes et journal", `Les alertes et leurs photos sont conservées ${duree} jour(s) sur le serveur puis effacées. Le navigateur garde seulement les sessions ouvertes, sans aucune donnée personnelle.`],
-      ["7. Sécurité", "Les échanges sont chiffrés (TLS) avec le certificat propre à chaque PC Flux. Les sessions peuvent être fermées à tout moment depuis l'onglet Compte."],
-      ["8. Vos droits (RGPD)", `Vous pouvez accéder à vos données, les rectifier, les exporter, demander leur effacement, vous opposer à leur traitement ou en demander la limitation. L'onglet Compte permet d'exporter vos données et de supprimer votre compte. Pour toute autre demande, adressez-vous au responsable${contact}. Vous pouvez aussi saisir l'autorité de protection des données (APD en Belgique, CNIL en France).`],
-      ["9. Feedback", "Le bouton Feedback ouvre votre messagerie ou GitHub avec un message que vous relisez avant de l'envoyer ; rien n'est envoyé automatiquement. Il est adressé à l'éditeur (DMS Security), pas au responsable du serveur."],
-      ["10. Logiciel libre", "L'interface web fait partie de Flux, logiciel libre (GNU AGPL-3.0) fourni sans garantie, développé avec l'aide d'outils d'intelligence artificielle. Code source : github.com/Daoakashi/Flux."],
-      ["11. Évolution", `Ces conditions peuvent évoluer ; la nouvelle version vous sera présentée et devra être acceptée pour continuer. Version ${i.cgu_version}.`],
-    ];
-  }
-  function blocCgu(info = etat.info) {
-    return el("div", { class: "cgu", tabindex: "0" }, texteCgu(info).flatMap(([t, p]) => [el("h4", { texte: t }), el("p", { texte: p })]));
-  }
-
-  function ecranInscription() {
+  /** Compte connecté, mais pas membre de ce PC : réclamer le PC (code affiché sur son écran) ou accepter l'invitation. */
+  function ecranSansAcces(invitation) {
+    const libre = !etat.info.proprietaire;
     const msg = el("div", { class: "msg erreur", role: "alert", hidden: true });
-    const champ = (id, libelle, attrs = {}, aide = "") => el("div", { class: "champ" },
-      el("label", { for: id, texte: libelle }), el("input", { id, ...attrs }), aide ? el("div", { class: "aide", texte: aide }) : null);
-    const coche = el("input", { type: "checkbox", id: "cgu" });
-    const bouton = el("button", { class: "btn principal large", type: "submit", texte: "Créer mon compte" });
-
-    async function envoyer(e) {
+    const champCode = el("input", { id: "prise", autocomplete: "off", autocapitalize: "characters", spellcheck: false,
+      placeholder: "K7QH-M3PX-W9TD", maxlength: 20 });
+    const reussir = () => entrerSurCePc().catch((ex) => { if (ex.etape) ex.etape(); else { msg.textContent = ex.message; msg.hidden = false; } });
+    const blocInvitation = invitation ? el("div", { class: "carte", style: "margin:12px 0" },
+      el("b", { texte: `Invitation de ${invitation.invite_par || "votre responsable"}` }),
+      el("p", { class: "aide", texte: `Accès à « ${invitation.machine} » (${invitation.role === "admin" ? "administrateur" : "membre"}).` }),
+      el("button", { class: "btn principal", type: "button", texte: "Accepter l'invitation", onclick: async () => {
+        try { await apiCentral(`invitations/${invitation.id}/accepter`, { methode: "POST", corps: {} }); await reussir(); }
+        catch (ex) { msg.textContent = ex.message; msg.hidden = false; }
+      } })) : null;
+    const form = el("form", { class: "boite", onsubmit: async (e) => {
       e.preventDefault();
-      const f = e.target, v = (id) => $(`#${id}`, f).value;
       msg.hidden = true;
-      const erreur = v("i_mdp") !== v("i_mdp2") ? "Les deux mots de passe ne sont pas identiques."
-        : !coche.checked ? "Vous devez accepter les conditions d'utilisation." : "";
-      if (erreur) { msg.textContent = erreur; msg.hidden = false; return; }
-      bouton.disabled = true;
       try {
-        const d = await api("inscription", { methode: "POST", corps: { prenom: v("i_prenom").trim(), nom: v("i_nom").trim(),
-          mail: v("i_mail").trim(), societe: v("i_societe").trim(), mot_de_passe: v("i_mdp"),
-          cgu_version: etat.info.cgu_version, appareil: appareil(), version_app: `Web ${VERSION_WEB}` } });
-        ecranConnexion(d.message, "ok", v("i_mail").trim());
-      } catch (err) {
-        msg.textContent = err.message;
+        await apiCentral("prise", { methode: "POST", corps: { cle: etat.info.cle, code: champCode.value } });
+        await reussir();
+      } catch (ex) {
+        msg.textContent = ex.donnees?.code === "attente"
+          ? "Cet enregistreur attend son activation par DMS Security (bêta fermée)." : ex.message;
         msg.hidden = false;
-        bouton.disabled = false;
-        msg.scrollIntoView({ block: "center", behavior: "smooth" });
       }
-    }
-
-    monter(el("div", { class: "ecran-connexion" },
-      el("form", { class: "boite large", onsubmit: envoyer },
-        marque(etat.info.nom || "Flux", "Créer un compte"),
-        msg,
-        el("div", { class: "ligne-champs" },
-          champ("i_prenom", "Prénom", { required: true, autocomplete: "given-name", maxlength: 60 }),
-          champ("i_nom", "Nom", { required: true, autocomplete: "family-name", maxlength: 60 })),
-        champ("i_mail", "Adresse mail", { type: "email", required: true, autocomplete: "email", autocapitalize: "none" }),
-        champ("i_societe", "Société", { autocomplete: "organization", maxlength: 120 }, "Celle pour laquelle vous surveillez, ex. le nom du magasin."),
-        el("div", { class: "ligne-champs" },
-          champ("i_mdp", "Mot de passe", { type: "password", required: true, minlength: 10, autocomplete: "new-password" }),
-          champ("i_mdp2", "Confirmer", { type: "password", required: true, minlength: 10, autocomplete: "new-password" })),
-        el("div", { class: "aide", style: "margin:-8px 0 14px;font-size:12.5px;color:var(--texte3)",
-          texte: "Au moins 10 caractères, avec au moins une lettre et un chiffre." }),
-        blocCgu(),
-        el("label", { class: "case" }, coche, "J'ai lu les conditions d'utilisation et l'information sur mes données personnelles."),
-        bouton,
-        el("div", { class: "lien-bas" }, "Déjà un compte ? ",
-          el("button", { type: "button", texte: "Se connecter", onclick: () => ecranConnexion() })))));
-    $("#i_prenom").focus();
-  }
-
-  function ecranNouvellesCgu() {
-    const coche = el("input", { type: "checkbox" });
-    const bouton = el("button", { class: "btn principal large", type: "submit", texte: "J'accepte les conditions d'utilisation", disabled: true });
-    coche.addEventListener("change", () => { bouton.disabled = !coche.checked; });
-    monter(el("div", { class: "ecran-connexion" },
-      el("form", { class: "boite large", onsubmit: async (e) => {
-        e.preventDefault();
-        bouton.disabled = true;
-        try {
-          etat.compte = await api("compte", { methode: "PATCH", corps: { cgu_version: etat.info.cgu_version } });
-          entrer();
-        } catch (err) { toast(err.message, "", "erreur"); bouton.disabled = false; }
-      } },
-        marque("Conditions d'utilisation", "Elles ont changé : merci de les relire"),
-        blocCgu(),
-        el("label", { class: "case" }, coche, "J'ai lu les conditions d'utilisation et l'information sur mes données personnelles."),
-        bouton,
-        el("div", { class: "lien-bas" }, el("button", { type: "button", texte: "Se déconnecter", onclick: deconnecter })))));
+    } },
+    marque(etat.info.nom || "Flux", central.compte ? `${central.compte.prenom} ${central.compte.nom} · ${central.compte.email}` : ""),
+    el("div", { class: "msg info", texte: "Votre compte n'a pas encore accès à cet enregistreur." }),
+    msg, blocInvitation,
+    libre ? [
+      el("p", { class: "aide", texte: "Cet enregistreur n'a pas encore de propriétaire. C'est le vôtre ? Saisissez le code de prise de possession affiché sur l'écran du PC Flux (page FluxLite), ou scannez son QR code avec l'appli FluxLite." }),
+      el("div", { class: "champ" }, el("label", { for: "prise", texte: "Code de prise de possession" }), champCode),
+      el("button", { class: "btn principal large", type: "submit", texte: "Devenir propriétaire" }),
+    ] : (invitation ? null : el("p", { class: "aide",
+      texte: `Demandez au propriétaire de « ${etat.info.nom || "cet enregistreur"} » de vous inviter avec l'adresse ${central.compte?.email || "de votre compte"} (appli FluxLite › Compte › Gérer les accès), puis rechargez cette page.` })),
+    el("div", { class: "lien-bas" }, el("button", { type: "button", texte: "Utiliser un autre compte", onclick: deconnecter })));
+    monter(el("div", { class: "ecran-connexion" }, form));
   }
 
   async function deconnecter() {
-    // ferme aussi les sessions des autres PC Flux ouvertes depuis ce navigateur
-    for (const s of etat.serveurs.filter((x) => !x.local && x.jeton)) {
-      try { await api("deconnexion", { methode: "POST", srv: s }); } catch { /* injoignable : la session expirera */ }
-      s.jeton = null;
-    }
-    sauverServeurs();
-    try { await api("deconnexion", { methode: "POST" }); } catch { /* déjà déconnecté */ }
+    try { if (srvIci().jeton) await api("deconnexion", { methode: "POST" }); } catch { /* déjà déconnecté */ }
+    try { if (central.jeton) await apiCentral("deconnexion", { methode: "POST", corps: {} }); } catch { /* idem */ }
+    central.jeton = null;
+    central.compte = null;
+    central.machine = null;
     etat.ecoute++;
     etat.compte = null;
-    etat.serveurs = [];
+    srvIci().jeton = null;
     ecranConnexion("Vous êtes déconnecté.", "info");
   }
 
@@ -648,47 +541,17 @@
     if (!etat.compte) return;
     etat.ecoute++;
     etat.compte = null;
-    etat.serveurs = [];
+    srvIci().jeton = null;
     ecranConnexion(message || "Session expirée : reconnectez-vous.", "info");
   }
 
-  function sessionDistantePerdue(srv) {
-    srv.jeton = null;
-    srv.erreur = "Session expirée : reconnectez-vous (Compte › Serveurs).";
-    sauverServeurs();
-    toast(`${srv.nom} : session expirée`, "Reconnectez ce serveur dans Compte › Serveurs.", "erreur", () => { location.hash = "#/compte"; });
-  }
-
-  // ===============================================================================================================
-  // Plusieurs PC Flux
-  // ===============================================================================================================
-  const cleServeurs = () => `flux.serveurs.${etat.compte?.id || "?"}@${location.host}`;
-
   function chargerServeurs() {
-    const ici = { ...ICI, nom: etat.compte.serveur || etat.info.nom || "Ce PC", affiche: stock.lire(`${cleServeurs()}.ici`, true) };
-    const autres = stock.lire(cleServeurs(), []).filter((s) => s && typeof s.url === "string").map((s) => ({
-      id: s.url, local: false, url: s.url, nom: s.nom || s.url, jeton: s.jeton || null, affiche: s.affiche !== false,
-      cle: s.cle || "", cameras: [], en_ligne: true, erreur: s.jeton ? "" : "Pas de session : reconnectez ce serveur.",
-    }));
-    etat.serveurs = [ici, ...autres];
+    const ici = srvIci();
+    ici.nom = etat.compte.serveur || etat.info.nom || "Ce PC";
+    ici.affiche = true;
+    etat.serveurs = [ici];
   }
-
-  function sauverServeurs() {
-    if (!etat.compte) return;
-    stock.ecrire(cleServeurs(), etat.serveurs.filter((s) => !s.local)
-      .map((s) => ({ url: s.url, nom: s.nom, jeton: s.jeton, affiche: s.affiche, cle: s.cle })));
-    stock.ecrire(`${cleServeurs()}.ici`, srvIci().affiche);
-  }
-
-  function normaliserAdresse(texte) {
-    let t = String(texte || "").trim().replace(/\/+$/, "");
-    if (!t) return "";
-    if (!/^https?:\/\//i.test(t)) t = `https://${t}`;
-    try {
-      const u = new URL(t);
-      return `https://${u.hostname.includes(":") ? `[${u.hostname.replace(/^\[|\]$/g, "")}]` : u.hostname}:${u.port || 47810}`;
-    } catch { return ""; }
-  }
+  function sauverServeurs() { /* un seul PC : celui qui sert cette page */ }
 
   // ===============================================================================================================
   // Application
@@ -702,21 +565,15 @@
 
   const droitPilotage = () => etat.serveurs.some((s) => (s.local ? etat.compte?.pilotage : s.compte?.pilotage) && (s.local || s.jeton));
 
+  // Droits sur ce PC (donnés par le propriétaire, caméra par caméra)
+  const droit = (nom) => !!etat.compte?.droits?.[nom];
+  const voitAlertes = () => droit("journal") || droit("alertes");
+
   function entrer() {
-    if (!etat.compte.cgu_a_jour) return ecranNouvellesCgu();
     chargerServeurs();
-    ecouterAlertes();
-    const c = etat.compte;
-    if (c.deux_facteurs_requis && !(c.deux_facteurs || []).length) {
-      history.replaceState(null, "", "#/compte");
-      toast("Double authentification demandée", "Votre responsable l'exige : activez-la dans Compte › Double authentification.", "alerte");
-    } else if (!location.hash) history.replaceState(null, "", "#/cameras");
+    if (droit("alertes")) ecouterAlertes();
+    if (!location.hash) history.replaceState(null, "", "#/cameras");
     router();
-    // profils des autres serveurs (droit de pilotage, nom) en arrière-plan
-    for (const s of etat.serveurs.filter((x) => !x.local && x.jeton)) {
-      api("compte", { srv: s }).then((c) => { s.compte = c; s.nom = c.serveur || s.nom; s.erreur = ""; sauverServeurs(); majNavigation(); })
-        .catch((e) => { s.erreur = e.message; });
-    }
   }
 
   function router() {
@@ -724,7 +581,7 @@
     const morceaux = location.hash.split("/");
     const vue = morceaux[1] || "cameras";
     if (vue === "camera" && morceaux[3]) return afficher("cameras", { srv: decodeURIComponent(morceaux[2]), id: decodeURIComponent(morceaux[3]) });
-    afficher(VUES[vue] && (vue !== "pilotage" || droitPilotage()) ? vue : "cameras");
+    afficher(VUES[vue] && (vue !== "pilotage" || droitPilotage()) && (vue !== "alertes" || voitAlertes()) ? vue : "cameras");
   }
   window.addEventListener("hashchange", router);
 
@@ -738,7 +595,7 @@
     const n = affiches().length;
     return el("nav", { class: "nav", "aria-label": "Navigation" },
       marque("Flux", n > 1 ? `${n} serveurs` : (etat.compte.serveur || etat.info.nom || "")),
-      lien("cameras"), lien("alertes"), droitPilotage() ? lien("pilotage") : null, lien("compte"),
+      lien("cameras"), voitAlertes() ? lien("alertes") : null, droitPilotage() ? lien("pilotage") : null, lien("compte"),
       el("div", { class: "bas" },
         el("button", { class: "lien-nav", type: "button", onclick: feedback }, ic("message"), "Feedback"),
         el("div", { texte: `${etat.compte.prenom} ${etat.compte.nom}` })));
@@ -803,14 +660,7 @@
       img.src = url; img.hidden = false; img.nextSibling.hidden = true;
       if (ancienne.startsWith("blob:")) URL.revokeObjectURL(ancienne);
     };
-    if (srv.local) {
-      const suivante = new Image();
-      suivante.onload = () => finir(true, suivante.src);
-      suivante.onerror = () => finir(false);
-      suivante.src = `${API}${chemin}&t=${Date.now()}`;
-    } else {
-      urlImage(srv, `${chemin}&t=${Date.now()}`).then((u) => finir(true, u), () => finir(false));
-    }
+    urlImage(srv, `${chemin}&t=${Date.now()}`).then((u) => finir(true, u), () => finir(false));
   }
 
   async function chargerCameras(srv) {
@@ -924,13 +774,12 @@
         video.removeAttribute("src"); video.hidden = true; rien.hidden = false; directOuvert = false; return;
       }
       if (!directOuvert) {
-        if (srv.local) video.src = `${API}${chemin}&t=${Date.now()}`;
-        else { arreterDirect = lireDirectDistant(srv, chemin, video, echecDirect); arrets.push(() => arreterDirect && arreterDirect()); }
+        arreterDirect = lireDirectDistant(srv, chemin, video, echecDirect);
+        arrets.push(() => arreterDirect && arreterDirect());
         directOuvert = true;
       }
       video.hidden = false; rien.hidden = true;
     }
-    video.addEventListener("error", () => { if (srv.local) echecDirect(); });
 
     const plein = el("button", { class: "btn petit fantome", type: "button", onclick: () => {
       if (document.fullscreenElement) document.exitFullscreen(); else cadreVideo.requestFullscreen?.();
@@ -1005,8 +854,7 @@
   function imagePhoto(l, attrs = {}) {
     const srv = srvPar(l.srv) || srvIci();
     const img = el("img", { alt: "", ...attrs });
-    if (srv.local) img.src = `${API}journal/${l.id}/photo`;
-    else urlImage(srv, `journal/${l.id}/photo`).then((u) => { img.src = u; }, () => { img.alt = "Photo indisponible"; });
+    urlImage(srv, `journal/${l.id}/photo`).then((u) => { img.src = u; }, () => { img.alt = "Photo indisponible"; });
     return img;
   }
 
@@ -1292,325 +1140,42 @@
   }
 
   // --- compte ----------------------------------------------------------------------------------------------------------
+  const LIBELLES_DROITS = { direct: "Vidéo en direct", journal: "Journal et photos", alertes: "Alertes", pilotage: "Pilotage",
+    commandes: "Marche / arrêt des caméras", armement: "Alarme", reglages: "Réglages de la détection" };
+  const LIBELLES_ROLES = { detenteur: "Propriétaire", admin: "Administrateur", membre: "Membre" };
+
   async function vueCompte() {
-    const c = etat.compte;
-    const zone = el("div", { class: "colonnes" });
-    monter(cadre("Compte", c.mail, [el("button", { class: "btn petit fantome", type: "button", onclick: deconnecter }, ic("sortie"), "Se déconnecter")], zone));
-    try { etat.compte = await api("compte"); } catch { return; }
-    dessinerCompte(zone);
-  }
-
-  // Ajouter un autre PC Flux (même compte si possible)
-  function ajouterServeur(existant = null) {
-    const msg = el("div", { class: "msg", hidden: true });
-    const montrer = (texte, genre = "erreur") => { msg.className = `msg ${genre}`; msg.textContent = texte; msg.hidden = !texte; };
-    const champAdresse = el("input", { id: "s_adresse", placeholder: "192.168.1.30 ou 192.168.1.30:47810", required: true,
-      value: existant ? existant.url.replace(/^https:\/\//, "") : "", autocapitalize: "none", spellcheck: false });
-    const champMail = el("input", { id: "s_mail", type: "email", value: etat.compte.mail, required: true, autocomplete: "username" });
-    const champMdp = el("input", { id: "s_mdp", type: "password", required: true, autocomplete: "current-password" });
-    const lienCert = el("a", { class: "btn petit", target: "_blank", rel: "noopener", hidden: true }, ic("lien"), "Ouvrir pour accepter le certificat");
-    const creer = el("div", { hidden: true });
-    const bouton = el("button", { class: "btn principal", type: "submit", texte: existant ? "Se reconnecter" : "Ajouter le serveur" });
-    let infoDistante = null;
-
-    async function verifier(url) {
-      const srv = { id: url, local: false, url, nom: url };
-      try { infoDistante = await api("info", { srv, sansJeton: true }); return srv; }
-      catch {
-        lienCert.href = url; lienCert.hidden = false;
-        montrer("Ce PC Flux ne répond pas encore à ce navigateur. Ouvrez son adresse dans un nouvel onglet, acceptez son certificat (« Avancé › Continuer »), fermez l'onglet puis réessayez. Vérifiez aussi que l'interface web est activée sur ce PC.", "info");
-        return null;
-      }
-    }
-
-    async function envoyer(e) {
-      e.preventDefault();
-      const url = normaliserAdresse(champAdresse.value);
-      if (!url) return montrer("Adresse invalide.");
-      if (url === `https://${location.host}` || (!existant && etat.serveurs.some((s) => s.url === url))) return montrer("Ce serveur est déjà dans la liste.");
-      bouton.disabled = true;
-      montrer("Connexion…", "info");
-      try {
-        const srv = await verifier(url);
-        if (!srv) return;
-        lienCert.hidden = true;
-        const d = await connexionComplete({ mail: champMail.value.trim(), mot_de_passe: champMdp.value,
-          appareil: appareil(), version_app: `Web ${VERSION_WEB}` }, { srv, sansJeton: true });
-        const nouveau = existant || { id: url, local: false, url, cameras: [], affiche: true };
-        Object.assign(nouveau, { nom: infoDistante.nom || url, jeton: d.jeton, compte: d.compte, erreur: "", en_ligne: true });
-        if (!d.compte.cgu_a_jour) await api("compte", { methode: "PATCH", srv: nouveau, corps: { cgu_version: infoDistante.cgu_version } }).catch(() => {});
-        if (!existant) etat.serveurs.push(nouveau);
-        sauverServeurs();
-        fermer();
-        toast(`${nouveau.nom} ajouté`, "Ses caméras apparaissent avec les autres.", "ok");
-        ecouterServeur(nouveau, etat.ecoute);
-        vueCompte();
-      } catch (err) {
-        if (err.code === 401 && infoDistante?.inscription) {
-          montrer(`${err.message} Vous n'avez peut-être pas encore de compte sur « ${infoDistante.nom} ».`);
-          creer.hidden = false;
-        } else montrer(err.message, err.donnees?.statut === "attente" ? "info" : "erreur");
-      } finally { bouton.disabled = false; }
-    }
-
-    // Pas de compte sur l'autre serveur : on le crée avec les mêmes informations (le responsable le valide)
-    async function creerCompte() {
-      if (!champMdp.value) return montrer("Indiquez le mot de passe que vous voulez utiliser sur ce serveur.");
-      const url = normaliserAdresse(champAdresse.value);
-      const srv = { id: url, local: false, url, nom: infoDistante?.nom || url };
-      const c = etat.compte;
-      const ok = await confirmer(`Créer votre compte sur « ${srv.nom} » ?`,
-        `Avec les mêmes informations : ${c.prenom} ${c.nom}, ${champMail.value.trim()}${c.societe ? `, ${c.societe}` : ""}. Vous acceptez les conditions d'utilisation de ce serveur (version ${infoDistante.cgu_version}). Son responsable devra peut-être valider le compte.`,
-        "Créer mon compte");
-      if (!ok) return;
-      try {
-        const d = await api("inscription", { methode: "POST", srv, sansJeton: true, corps: { prenom: c.prenom, nom: c.nom,
-          mail: champMail.value.trim(), societe: c.societe || c.entreprise || "", mot_de_passe: champMdp.value,
-          cgu_version: infoDistante.cgu_version, appareil: appareil(), version_app: `Web ${VERSION_WEB}` } });
-        creer.hidden = true;
-        montrer(d.statut === "actif" ? "Compte créé : cliquez sur « Ajouter le serveur »." : d.message, d.statut === "actif" ? "ok" : "info");
-      } catch (err) { montrer(err.message); }
-    }
-    creer.append(el("button", { class: "btn petit", type: "button", onclick: creerCompte }, ic("plus"), "Créer mon compte sur ce serveur avec mes informations"));
-
-    const fermer = fenetre(el("form", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:500px", onsubmit: envoyer },
-      el("h3", { texte: existant ? `Se reconnecter à « ${existant.nom} »` : "Ajouter un autre PC Flux" }),
-      el("p", { texte: "Ses caméras et ses alertes s'affichent avec celles de ce PC. Chaque PC garde ses propres comptes et ses propres droits. L'interface web doit y être activée (page FluxLite)." }),
-      msg,
-      el("div", { class: "champ" }, el("label", { for: "s_adresse", texte: "Adresse du PC Flux" }), champAdresse,
-        el("div", { class: "aide", texte: "Celle affichée dans sa page FluxLite › Interface web." })),
-      el("div", { class: "champ" }, el("label", { for: "s_mail", texte: "Adresse mail sur ce serveur" }), champMail),
-      el("div", { class: "champ" }, el("label", { for: "s_mdp", texte: "Mot de passe sur ce serveur" }), champMdp,
-        el("div", { class: "aide", texte: "Si votre responsable a transféré votre compte, c'est le même que sur ce PC." })),
-      el("div", { class: "boutons", style: "justify-content:flex-start;margin-bottom:12px" }, lienCert, creer),
-      el("div", { class: "boutons" },
-        el("button", { class: "btn fantome", type: "button", texte: "Annuler", onclick: () => fermer() }), bouton)));
-    (existant ? champMdp : champAdresse).focus();
-  }
-
-  // --- double authentification -------------------------------------------------------------------------------------
-  function panneauSecurite(zone) {
-    const p = el("div", { class: "panneau", id: "securite" }, el("h3", { texte: "Double authentification" }),
-      el("div", { class: "roue petite" }));
-    api("compte/securite").then((st) => remplirSecurite(p, st, zone)).catch((e) => p.append(el("div", { class: "msg erreur", texte: e.message })));
-    return p;
-  }
-
-  function montrerCodesSecours(codes) {
-    const texte = codes.join("\n");
-    const fermer = fenetre(el("div", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:440px" },
-      el("h3", { texte: "Vos codes de secours" }),
-      el("p", { texte: "Gardez-les en lieu sûr (imprimés, gestionnaire de mots de passe). Chacun permet de se connecter une fois si vous perdez votre téléphone. Ils ne seront plus affichés." }),
-      el("pre", { style: "font-size:17px;letter-spacing:2px;columns:2;background:var(--surface2);padding:14px;border-radius:10px;text-align:center", texte: texte }),
-      el("div", { class: "boutons" },
-        el("button", { class: "btn", type: "button", texte: "Copier", onclick: (e) => { navigator.clipboard?.writeText(texte); e.target.textContent = "Copié ✓"; } }),
-        el("a", { class: "btn", download: "codes-secours-flux.txt", href: `data:text/plain;charset=utf-8,${encodeURIComponent(texte)}`, texte: "Télécharger" }),
-        el("button", { class: "btn principal", type: "button", texte: "Je les ai notés", onclick: () => fermer() }))));
-  }
-
-  async function actionSecurite(route, corps, zone, { motDePasse = true, titre = "", texte = "" } = {}) {
-    let mdp = "";
-    if (motDePasse) {
-      mdp = await confirmer(titre || "Confirmez votre mot de passe", texte || "Pour modifier la sécurité du compte, saisissez votre mot de passe.", "Confirmer", { champMdp: true });
-      if (mdp === null) return null;
-    }
-    try {
-      const r = await api(route, { methode: "POST", corps: { ...corps, mot_de_passe: mdp } });
-      if (r.message) toast(r.message, "", "ok");
-      if (r.codes_secours_nouveaux) montrerCodesSecours(r.codes_secours_nouveaux);
-      etat.compte = await api("compte");
-      dessinerCompte(zone);
-      return r;
-    } catch (e) { toast(e.message, "", "erreur"); return null; }
-  }
-
-  async function activerTotp(zone) {
-    let prep;
-    try { prep = await api("compte/totp/preparer", { methode: "POST", corps: {} }); } catch (e) { return toast(e.message, "", "erreur"); }
-    const msg = el("div", { class: "msg erreur", hidden: true });
-    const code = el("input", { inputmode: "numeric", autocomplete: "one-time-code", maxlength: 6, required: true, placeholder: "123456",
-      style: "font-size:20px;letter-spacing:3px;text-align:center" });
-    const mdp = el("input", { type: "password", required: true, autocomplete: "current-password" });
-    const form = el("form", { class: "fenetre", role: "dialog", "aria-modal": "true", style: "max-width:480px", onsubmit: async (e) => {
-      e.preventDefault();
-      try {
-        const r = await api("compte/totp/activer", { methode: "POST", corps: { code: code.value.trim(), mot_de_passe: mdp.value } });
-        fermer();
-        toast(r.message || "Appli d'authentification activée", "", "ok");
-        if (r.codes_secours_nouveaux) montrerCodesSecours(r.codes_secours_nouveaux);
-        etat.compte = await api("compte");
-        dessinerCompte(zone);
-      } catch (err) { msg.textContent = err.message; msg.hidden = false; }
-    } },
-      el("h3", { texte: "Appli d'authentification" }),
-      el("p", { texte: "1. Dans Google Authenticator, Microsoft Authenticator, 2FAS… ajoutez un compte en scannant ce QR code." }),
-      prep.qr_svg ? el("img", { alt: "QR code", width: 180, height: 180, style: "display:block;margin:0 auto 10px;border-radius:8px",
-        src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(prep.qr_svg)}` }) : null,
-      el("p", { style: "font-size:13px;color:var(--texte2)", texte: "Ou saisissez cette clé à la main :" }),
-      el("pre", { style: "text-align:center;font-size:15px;letter-spacing:1px;background:var(--surface2);padding:10px;border-radius:10px;user-select:all", texte: prep.secret_groupe }),
-      el("p", { texte: "2. Saisissez le code à 6 chiffres qu'elle affiche, et votre mot de passe." }),
-      msg,
-      el("div", { class: "ligne-champs" },
-        el("div", { class: "champ" }, el("label", { texte: "Code" }), code),
-        el("div", { class: "champ" }, el("label", { texte: "Mot de passe" }), mdp)),
-      el("div", { class: "boutons" },
-        el("button", { class: "btn fantome", type: "button", texte: "Annuler", onclick: () => fermer() }),
-        el("button", { class: "btn principal", type: "submit", texte: "Activer" })));
-    const fermer = fenetre(form);
-    code.focus();
-  }
-
-  function remplirSecurite(p, st, zone) {
-    const actif = st.totp || st.mail || st.cles.length > 0;
-    const ligne = (titre, sous, droite) => el("div", { class: "session" },
-      el("div", { class: "txt" }, el("b", { texte: titre }), el("span", { texte: sous })), droite);
-    const etatBadge = (on) => on ? el("span", { class: "badge", texte: "Activé" }) : null;
-    p.replaceChildren(...[el("h3", { texte: "Double authentification" }),
-      st.requis && !actif ? el("div", { class: "msg erreur", texte: "Votre responsable demande la double authentification pour ce compte : activez au moins un moyen ci-dessous." }) : null,
-      el("p", { style: "margin:0 0 6px;color:var(--texte2);font-size:14px",
-        texte: "En plus du mot de passe, un second élément que vous seul avez est demandé à chaque connexion. Le mot de passe seul ne suffit plus à entrer." }),
-      ligne("Appli d'authentification", st.totp ? "Google Authenticator, Microsoft Authenticator…" : "Code à 6 chiffres qui change toutes les 30 s",
-        st.totp ? el("span", {}, etatBadge(true), " ", el("button", { class: "btn petit fantome danger", type: "button", texte: "Retirer",
-          onclick: () => actionSecurite("compte/totp/desactiver", {}, zone, { titre: "Retirer l'appli d'authentification ?" }) }))
-          : el("button", { class: "btn petit", type: "button", texte: "Activer", onclick: () => activerTotp(zone) })),
-      ligne("Code par e-mail", st.mail_possible ? `Envoyé à ${st.mail_masque} à chaque connexion` : "Indisponible : les mails ne sont pas réglés sur ce PC Flux",
-        st.mail ? el("span", {}, etatBadge(true), " ", el("button", { class: "btn petit fantome danger", type: "button", texte: "Retirer",
-          onclick: () => actionSecurite("compte/double_mail", { actif: false }, zone) }))
-          : el("button", { class: "btn petit", type: "button", texte: "Activer", disabled: !st.mail_possible,
-            onclick: () => actionSecurite("compte/double_mail", { actif: true }, zone) })),
-      ligne("Clé du téléphone + empreinte", st.cles.length ? st.cles.map((k) => k.nom).join(", ") : "S'active depuis l'appli FluxLite (Compte › Sécurité)",
-        st.cles.length ? el("span", {}, ...st.cles.map((k) => el("button", { class: "btn petit fantome danger", type: "button", texte: `Retirer ${k.nom}`,
-          onclick: () => actionSecurite("compte/cles/supprimer", { id: k.id }, zone, { titre: `Retirer la clé « ${k.nom} » ?` }) }))) : null),
-      actif ? ligne("Codes de secours", `${st.codes_secours} code(s) restant(s), un par connexion si le téléphone est perdu`,
-        el("button", { class: "btn petit", type: "button", texte: "Nouveaux codes",
-          onclick: () => actionSecurite("compte/codes_secours", {}, zone, { titre: "Générer de nouveaux codes ?", texte: "Les anciens codes ne fonctionneront plus." }) })) : null]
-      .filter(Boolean));
-  }
-
-  function dessinerCompte(zone) {
-    const c = etat.compte;
-    const initiales = `${(c.prenom || "?")[0]}${(c.nom || "")[0] || ""}`.toUpperCase();
-
-    // profil
-    const msgProfil = el("div", { class: "msg", hidden: true });
-    const formProfil = el("form", { onsubmit: async (e) => {
-      e.preventDefault();
-      try {
-        etat.compte = await api("compte", { methode: "PATCH", corps: { prenom: $("#p_prenom").value.trim(), nom: $("#p_nom").value.trim() } });
-        toast("Profil enregistré", "", "ok");
-        dessinerCompte(zone);
-        majNavigation();
-      } catch (err) { msgProfil.className = "msg erreur"; msgProfil.textContent = err.message; msgProfil.hidden = false; }
-    } }, msgProfil,
-    el("div", { class: "ligne-champs" },
-      el("div", { class: "champ" }, el("label", { for: "p_prenom", texte: "Prénom" }), el("input", { id: "p_prenom", value: c.prenom, required: true, maxlength: 60 })),
-      el("div", { class: "champ" }, el("label", { for: "p_nom", texte: "Nom" }), el("input", { id: "p_nom", value: c.nom, required: true, maxlength: 60 }))),
-    el("button", { class: "btn petit", type: "submit", texte: "Enregistrer" }));
-
-    // mot de passe
-    const msgMdp = el("div", { class: "msg", hidden: true });
-    const formMdp = el("form", { onsubmit: async (e) => {
-      e.preventDefault();
-      const f = e.target;
-      msgMdp.hidden = true;
-      if ($("#m_nouveau", f).value !== $("#m_confirmer", f).value) {
-        msgMdp.className = "msg erreur"; msgMdp.textContent = "Les deux nouveaux mots de passe ne sont pas identiques."; msgMdp.hidden = false; return;
-      }
-      try {
-        const d = await api("compte/mot_de_passe", { methode: "POST", corps: { ancien: $("#m_ancien", f).value, nouveau: $("#m_nouveau", f).value } });
-        f.reset();
-        msgMdp.className = "msg ok"; msgMdp.textContent = d.message; msgMdp.hidden = false;
-        etat.compte = await api("compte");
-      } catch (err) { msgMdp.className = "msg erreur"; msgMdp.textContent = err.message; msgMdp.hidden = false; }
-    } }, msgMdp,
-    el("div", { class: "champ" }, el("label", { for: "m_ancien", texte: "Mot de passe actuel" }),
-      el("input", { id: "m_ancien", type: "password", required: true, autocomplete: "current-password" })),
-    el("div", { class: "ligne-champs" },
-      el("div", { class: "champ" }, el("label", { for: "m_nouveau", texte: "Nouveau" }),
-        el("input", { id: "m_nouveau", type: "password", required: true, minlength: 10, autocomplete: "new-password" })),
-      el("div", { class: "champ" }, el("label", { for: "m_confirmer", texte: "Confirmer" }),
-        el("input", { id: "m_confirmer", type: "password", required: true, minlength: 10, autocomplete: "new-password" }))),
-    el("div", { class: "aide", style: "font-size:12.5px;color:var(--texte3);margin:-6px 0 12px", texte: "Au moins 10 caractères, avec au moins une lettre et un chiffre. Vos autres appareils seront déconnectés. Le mot de passe des autres serveurs ne change pas." }),
-    el("button", { class: "btn petit", type: "submit", texte: "Changer le mot de passe" }));
-
-    // sessions
-    const revoquer = async (id) => {
-      try { etat.compte = await api("compte/sessions/revoquer", { methode: "POST", corps: { id } }); dessinerCompte(zone); }
-      catch (e) { toast(e.message, "", "erreur"); }
-    };
-    const sessions = c.sessions.map((s) => el("div", { class: "session" },
-      el("div", { class: "txt" }, el("b", { texte: s.appareil || "Appareil inconnu" }),
-        el("span", { texte: `${s.ip || ""} · active ${quand(s.activite)} · expire le ${date(s.expire_le)}` })),
-      s.courante ? el("span", { class: "badge", texte: "Cet appareil" })
-        : el("button", { class: "btn petit fantome", type: "button", texte: "Déconnecter", onclick: () => revoquer(s.id) })));
-
-    // serveurs
-    const lignesServeurs = etat.serveurs.map((s) => el("div", { class: "session" },
-      el("div", { class: "txt" }, el("b", { texte: s.nom }),
-        el("span", { texte: s.local ? `Ce PC · ${location.host}` : `${s.url.replace("https://", "")}${s.erreur ? ` · ${s.erreur}` : s.compte ? ` · ${s.compte.mail}` : ""}` })),
-      s.local || s.jeton ? el("label", { style: "display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--texte2)" }, "Affiché",
-        inter(s.affiche, async (v) => { s.affiche = v; if (!etat.serveurs.some((x) => x.affiche)) srvIci().affiche = true; sauverServeurs(); majNavigation(); }, { libelle: `Afficher ${s.nom}` })) : null,
-      s.local ? null : (s.jeton ? null : el("button", { class: "btn petit", type: "button", texte: "Se reconnecter", onclick: () => ajouterServeur(s) })),
-      s.local ? null : el("button", { class: "btn petit fantome danger", type: "button", texte: "Retirer", onclick: async () => {
-        if (!await confirmer(`Retirer « ${s.nom} » ?`, "Ce navigateur ferme sa session sur ce serveur. Votre compte là-bas n'est pas supprimé.", "Retirer")) return;
-        if (s.jeton) { try { await api("deconnexion", { methode: "POST", srv: s }); } catch { /* injoignable */ } }
-        etat.serveurs = etat.serveurs.filter((x) => x !== s);
-        sauverServeurs();
-        dessinerCompte(zone);
-        majNavigation();
-      } })));
-
-    const i = etat.info;
-    zone.replaceChildren(
-      el("div", {},
-        el("div", { class: "panneau" },
-          el("div", { class: "profil" }, el("div", { class: "avatar", texte: initiales }),
-            el("div", {}, el("b", { texte: `${c.prenom} ${c.nom}` }), el("span", { texte: c.mail }))),
-          el("dl", { class: "def" },
-            el("dt", { texte: "Serveur" }), el("dd", { texte: c.serveur }),
-            el("dt", { texte: "Entreprise" }), el("dd", { texte: c.entreprise || "Aucune (en attente d'attribution)" }),
-            c.societe ? [el("dt", { texte: "Société indiquée" }), el("dd", { texte: c.societe })] : null,
-            el("dt", { texte: "Pilotage" }), el("dd", { texte: c.pilotage ? "Autorisé" : "Non autorisé" }),
-            el("dt", { texte: "Compte créé" }), el("dd", { texte: date(c.cree_le) }))),
-        el("div", { class: "panneau" }, el("h3", { texte: "Mon profil" }), formProfil),
-        el("div", { class: "panneau" }, el("h3", { texte: "Mot de passe" }), formMdp),
-        panneauSecurite(zone)),
-      el("div", {},
-        el("div", { class: "panneau" }, el("h3", { texte: "Serveurs Flux" }),
-          el("p", { style: "margin:0 0 6px;color:var(--texte2);font-size:14px",
-            texte: "Suivez plusieurs établissements depuis cette page : ajoutez leurs PC Flux. Chaque serveur garde ses propres comptes et ses propres droits." }),
-          lignesServeurs,
-          el("div", { class: "boutons", style: "margin-top:12px" },
-            el("button", { class: "btn petit", type: "button", onclick: () => ajouterServeur() }, ic("plus"), "Ajouter un PC Flux"))),
-        el("div", { class: "panneau" }, el("h3", { texte: "Appareils connectés à ce PC" }), sessions,
-          c.sessions.length > 1 ? el("div", { class: "boutons", style: "margin-top:12px" },
-            el("button", { class: "btn petit", type: "button", texte: "Déconnecter tous les autres", onclick: () => revoquer("autres") })) : null),
-        el("div", { class: "panneau" }, el("h3", { texte: "Mes données (RGPD)" }),
-          el("p", { style: "margin:0 0 12px;color:var(--texte2);font-size:14px",
-            texte: `Responsable du traitement : ${(i.responsable || "").trim() || "l'entreprise qui exploite ce serveur"}${(i.contact || "").trim() ? ` · contact : ${i.contact.trim()}` : ""}. Les alertes sont effacées après ${i.conservation_journal || 7} jour(s).` }),
-          el("div", { class: "boutons" },
-            el("a", { class: "btn petit", href: `${API}compte/export`, download: "fluxlite-mes-donnees.json", texte: "Exporter mes données" }),
-            el("button", { class: "btn petit fantome danger", type: "button", texte: "Supprimer mon compte", onclick: async () => {
-              const mdp = await confirmer("Supprimer votre compte ?",
-                "Votre compte et vos sessions seront effacés de ce serveur. Cette action est définitive.", "Supprimer", { danger: true, champMdp: true });
-              if (mdp === null) return;
-              try {
-                const d = await api("compte", { methode: "DELETE", corps: { mot_de_passe: mdp } });
-                etat.ecoute++;
-                etat.compte = null;
-                ecranConnexion(d.message, "ok");
-              } catch (e) { toast(e.message, "", "erreur"); }
-            } }))),
-        el("div", { class: "panneau" }, el("h3", { texte: "À propos" }),
-          el("dl", { class: "def" },
-            el("dt", { texte: "Flux" }), el("dd", { texte: i.version_flux || "—" }),
-            el("dt", { texte: "Interface web" }), el("dd", { texte: VERSION_WEB }),
-            el("dt", { texte: "Conditions" }), el("dd", { texte: `version ${c.cgu_version || "—"}` })),
-          el("p", { style: "margin:12px 0 0;color:var(--texte2);font-size:13px",
-            texte: "Flux a été conçu et développé avec l'aide d'outils d'intelligence artificielle (assistant de programmation), sous la direction et la vérification de son auteur. Aucune donnée de ce PC n'est envoyée à un service d'IA." }),
-          el("p", { style: "margin:8px 0 0;color:var(--texte3);font-size:12px", texte: "Crédits : conception, choix des fonctions, tests et validation par DMS Security. Code et textes écrits en partie avec l'assistant d'IA Claude (Anthropic), qui cède à l'utilisateur ses droits éventuels sur ce qu'il produit. La licence AGPL-3.0 couvre l'apport humain ; les parties produites uniquement par l'IA peuvent ne pas être protégées par le droit d'auteur." }),
-          el("div", { class: "boutons", style: "margin-top:12px" },
-            el("button", { class: "btn petit", type: "button", onclick: feedback }, ic("message"), "Feedback")))));
+    const c = etat.compte, i = etat.info;
+    const droits = c.droits || {};
+    const liste = Object.keys(LIBELLES_DROITS).filter((k) => droits[k]).map((k) => LIBELLES_DROITS[k]);
+    const cams = droits.cameras === "*" || droits.cameras == null ? "toutes les caméras"
+      : `${droits.cameras.length} caméra(s) : ${droits.cameras.join(", ")}`;
+    monter(cadre("Compte", `${c.prenom} ${c.nom}`, null, el("div", { class: "grille-compte" },
+      el("div", { class: "panneau" }, el("h3", { texte: "Votre compte Flux" }),
+        el("dl", { class: "def" },
+          el("dt", { texte: "Nom" }), el("dd", { texte: `${c.prenom} ${c.nom}` }),
+          el("dt", { texte: "Adresse" }), el("dd", { texte: c.mail || "—" }),
+          el("dt", { texte: "Double authentification" }), el("dd", { texte: c.deux_facteurs ? "Activée" : "Non activée" })),
+        el("p", { class: "aide", style: "margin:12px 0 0",
+          texte: "Mot de passe, double authentification et invitations se gèrent dans l'appli FluxLite (onglet Compte)." }),
+        el("div", { class: "boutons", style: "margin-top:12px" },
+          el("button", { class: "btn petit", type: "button", onclick: deconnecter }, ic("sortie"), "Se déconnecter"))),
+      el("div", { class: "panneau" }, el("h3", { texte: `Sur ${c.serveur || i.nom || "ce PC"}` }),
+        el("dl", { class: "def" },
+          el("dt", { texte: "Rôle" }), el("dd", { texte: LIBELLES_ROLES[c.role] || c.role_libelle || c.role }),
+          el("dt", { texte: "Droits" }), el("dd", { texte: liste.length ? liste.join(", ") : "aucun" }),
+          el("dt", { texte: "Caméras" }), el("dd", { texte: cams })),
+        el("p", { class: "aide", style: "margin:12px 0 0",
+          texte: "Chaque accès (vidéo, journal, réglage) est noté dans le journal des accès de ce PC. Les droits sont donnés par le propriétaire." })),
+      el("div", { class: "panneau" }, el("h3", { texte: "À propos" }),
+        el("dl", { class: "def" },
+          el("dt", { texte: "Flux" }), el("dd", { texte: i.version_flux || "—" }),
+          el("dt", { texte: "Interface web" }), el("dd", { texte: VERSION_WEB })),
+        el("p", { style: "margin:12px 0 0;color:var(--texte2);font-size:13px",
+          texte: "Flux a été conçu et développé avec l'aide d'outils d'intelligence artificielle (assistant de programmation), sous la direction et la vérification de son auteur. Aucune donnée de ce PC n'est envoyée à un service d'IA." }),
+        el("p", { style: "margin:8px 0 0;color:var(--texte3);font-size:12px", texte: "Crédits : conception, choix des fonctions, tests et validation par DMS Security. Code et textes écrits en partie avec l'assistant d'IA Claude (Anthropic), qui cède à l'utilisateur ses droits éventuels sur ce qu'il produit. La licence AGPL-3.0 couvre l'apport humain ; les parties produites uniquement par l'IA peuvent ne pas être protégées par le droit d'auteur." }),
+        el("div", { class: "boutons", style: "margin-top:12px" },
+          el("button", { class: "btn petit", type: "button", onclick: feedback }, ic("message"), "Feedback"))))));
   }
 
   demarrer();
