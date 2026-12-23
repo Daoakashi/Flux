@@ -75,7 +75,8 @@ def preparer():
     print(f"Adresse du serveur et clé de vérification ajoutées au code livré ({adresse()}).")
     # Flux 0.16 : clé publique qui signe les laissez-passer et les listes d'accès (vérifiés hors ligne par Flux)
     try:
-        with urllib.request.urlopen(adresse() + "/api/comptes/cle-publique", timeout=30) as r:
+        with urllib.request.urlopen(urllib.request.Request(adresse() + "/api/comptes/cle-publique",
+                headers={"User-Agent": "Flux-publication"}), timeout=30) as r:
             k = json.loads(r.read())
         if not (k.get("kid") and k.get("spki")):
             raise ValueError("réponse incomplète")
