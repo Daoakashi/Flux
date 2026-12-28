@@ -78,6 +78,8 @@ class Reglage:
                 return bool(valeur)
             if self.type == "int":
                 v = int(round(float(valeur)))
+                if v == 0 and self.cle in ("clips.conservation", "fluxlite.conservation_journal"):
+                    return 30  # ancien « 0 = sans limite » : un mois, le maximum de la loi caméras (pas 1 jour !)
             elif self.type == "float":
                 v = float(valeur)
             elif self.type == "choix":
@@ -429,7 +431,11 @@ SCHEMA = [
     R("fluxlite.contact", "fluxlite", "Contact pour les données personnelles", "texte", "",
       "Mail où les utilisateurs exercent leurs droits (accès, rectification, effacement)."),
     R("fluxlite.conservation_journal", "fluxlite", "Conserver les alertes envoyées aux téléphones", "int", 7,
-      "Le journal de l'application et ses photos sont effacés ensuite. 0 = sans limite.", None, 0, 365, 1, " jours"),
+      "Le journal de l'application et ses photos sont effacés ensuite (loi caméras : un mois au plus, trois pour un "
+      "lieu à risque).", None, 1, 90, 1, " jours"),
+    R("fluxlite.captures_interdites", "fluxlite", "Interdire les captures d'écran dans FluxLite", "bool", True,
+      "Les membres ne peuvent pas le désactiver. Les images ne sortent que par « Exporter » (motif, registre, "
+      "filigrane)."),
     R("fluxlite.actions", "fluxlite", "Envoyer aussi les actions", "bool", False,
       "Entrées, sorties et stationnements dans le journal du téléphone, en plus des alertes."),
     R("fluxlite.largeur", "fluxlite", "Largeur des images", "int", 960,
@@ -465,8 +471,9 @@ SCHEMA = [
       "640 px : environ 1 Mo pour 10 s, lisible partout. Plus grand = plus net mais plus lourd.",
       None, 320, 1280, 32, " px"),
     R("clips.fps", "clips", "Images par seconde", "int", 12, "", None, 4, 25, 1, "", True),
-    R("clips.conservation", "clips", "Conserver les vidéos", "int", 30, "0 = sans limite.", None, 0, 3650, 1,
-      " jours"),
+    R("clips.conservation", "clips", "Conserver les vidéos", "int", 7,
+      "Loi caméras : un mois au plus (trois pour un lieu à risque désigné par arrêté royal). Une vidéo exportée comme "
+      "preuve (police, sinistre) est gelée à part et n'est pas concernée.", None, 1, 90, 1, " jours"),
 
     # --- Espace disque ------------------------------------------------------------------------
     R("ivs.son", "ivs", "Son de l'alarme", "choix", "base",

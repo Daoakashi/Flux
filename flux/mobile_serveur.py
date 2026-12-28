@@ -440,6 +440,11 @@ CREATE INDEX IF NOT EXISTS sessions_compte ON sessions(compte_id);
 CREATE TABLE IF NOT EXISTS cles_appareils (
     id INTEGER PRIMARY KEY, compte_id INTEGER NOT NULL REFERENCES comptes(id) ON DELETE CASCADE,
     nom TEXT NOT NULL, cle TEXT NOT NULL, empreinte TEXT NOT NULL, cree_le REAL NOT NULL, dernier_usage REAL);
+CREATE TABLE IF NOT EXISTS exports (
+    id INTEGER PRIMARY KEY, heure REAL NOT NULL, compte_id INTEGER NOT NULL, mail TEXT NOT NULL, nom TEXT NOT NULL,
+    journal_id INTEGER NOT NULL, camera TEXT NOT NULL, type TEXT NOT NULL, motif TEXT NOT NULL,
+    reference TEXT NOT NULL DEFAULT '', destinataire TEXT NOT NULL DEFAULT '', empreinte TEXT NOT NULL,
+    original TEXT NOT NULL, copie TEXT NOT NULL, fin_conservation REAL NOT NULL, efface_le REAL);
 CREATE TABLE IF NOT EXISTS codes_mail (
     id INTEGER PRIMARY KEY, compte_id INTEGER NOT NULL REFERENCES comptes(id) ON DELETE CASCADE,
     nature TEXT NOT NULL, empreinte TEXT NOT NULL, cree_le REAL NOT NULL, expire_le REAL NOT NULL,
@@ -676,6 +681,25 @@ class Comptes:
         return self._x("INSERT INTO journal (heure, camera, texte, niveau, prioritaire, photo, clip) "
                        "VALUES (?,?,?,?,?,?,?)",
                        (heure, camera, texte[:500], niveau, int(prioritaire), photo, clip)).lastrowid
+
+    def photo_brute(self, jid):
+        return self._un("SELECT camera, photo, heure, texte FROM journal WHERE id = ?", (jid,))
+
+    def ajouter_export(self, **e):
+        cols = ", ".join(e)
+        return self._x(f"INSERT INTO exports ({cols}) VALUES ({','.join('?' * len(e))})", tuple(e.values())).lastrowid
+
+    def maj_export(self, eid, **e):
+        self._x(f"UPDATE exports SET {', '.join(f'{k} = ?' for k in e)} WHERE id = ?", (*e.values(), eid))
+
+    def export(self, eid):
+        return self._un("SELECT * FROM exports WHERE id = ?", (eid,))
+
+    def exports(self, limite=500):
+        return self._tous("SELECT * FROM exports ORDER BY id DESC LIMIT ?", (limite,))
+
+    def exports_echus(self, t):
+        return self._tous("SELECT * FROM exports WHERE efface_le IS NULL AND fin_conservation < ?", (t,))
 
     def clip_journal(self, jid):
         return self._un("SELECT camera, clip FROM journal WHERE id = ?", (jid,))
@@ -1211,6 +1235,36 @@ class ServeurFluxLite:
         except Exception:  # noqa: BLE001
             return ""
 
+    def _menage(self):
+        """Toutes les 6 h : journal des téléphones, sessions et exports échus (le PC peut tourner des mois)."""
+        try:
+            self.comptes.purger(int(self.r("conservation_journal", 7)))
+            self.purger_exports()
+        except Exception:  # noqa: BLE001
+            pass
+        t = threading.Timer(6 * 3600, self._menage)
+        t.daemon = True
+        t.start()
+        self._minuterie_menage = t
+
+    def dossier_preuves(self):
+        """Originaux gelés et copies exportées : hors du ménage des vidéos, effacés à leur date de fin."""
+        try:
+            return os.path.realpath(os.path.join(self.reglages.dossier_sortie(), "preuves"))
+        except Exception:  # noqa: BLE001
+            return getattr(self, "_dossier_preuves", "")
+
+    def purger_exports(self):
+        t = time.time()
+        for e in self.comptes.exports_echus(t):
+            for f in (e["original"], e["copie"]):
+                try:
+                    if f:
+                        os.remove(f)
+                except OSError:
+                    pass
+            self.comptes.maj_export(e["id"], efface_le=t)
+
     def dossier_videos(self):
         """Dossier où Flux range les vidéos des passages (seul endroit d'où un clip peut être servi)."""
         try:
@@ -1428,6 +1482,7 @@ class ServeurFluxLite:
         except Exception as e:  # noqa: BLE001 — l'adresse IP reste utilisable
             self.rappel(f"Réseau local : {e}", "erreur")
         self.comptes.purger(int(self.r("conservation_journal", 7)))
+        self._menage()
         if self.r("relais", True):
             self.relais.demarrer()
         self.enregistreur.demarrer()
@@ -1446,6 +1501,9 @@ class ServeurFluxLite:
         return self.identite.lien_appairage(adresses, port, self.nom, texte_adresse(annoncee) if annoncee else "")
 
     def arreter(self):
+        m = getattr(self, "_minuterie_menage", None)
+        if m is not None:
+            m.cancel()
         self.relais.arreter()
         self.enregistreur.arreter()
         if self._mdns is not None:
@@ -1862,6 +1920,16 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                     return
                 self.appli.journal_acces(compte, "photo", p[4])
                 return self.photo(compte, p[4])
+            if len(p) == 6 and p[3] == "journal" and p[5] == "export" and methode == "POST":
+                return self.exporter(compte, p[4])
+            if len(p) == 4 and p[3] == "exports" and methode == "GET":
+                if compte.get("role") not in ("detenteur", "admin"):
+                    return self.erreur(403, "Registre des exports : détenteur ou administrateur.")
+                champs = ("id", "heure", "mail", "nom", "camera", "type", "motif", "reference", "destinataire",
+                          "empreinte", "fin_conservation", "efface_le")
+                return self.json({"exports": [{k: e[k] for k in champs} for e in self.appli.comptes.exports()]})
+            if len(p) == 6 and p[3] == "exports" and p[5] == "fichier" and methode in ("GET", "HEAD"):
+                return self.fichier_export(compte, p[4])
             if len(p) == 6 and p[3] == "journal" and p[5] == "clip" and methode in ("GET", "HEAD"):
                 if not self.droit(compte, "journal"):
                     return
@@ -1904,6 +1972,7 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                    # relais choisi à la main (vide = celui du site) : l'appli le retient pour l'accès hors WiFi
                    "relais": texte_adresse(a.relais.adresse_annoncee()) if a.r("relais", True) else "",
                    "relais_actif": bool(a.r("relais", True)), "web": bool(a.r("web", True)),
+                   "captures_interdites": bool(a.r("captures_interdites", True)),
                    "central": a.adresse_central() or "",
                    "proprietaire": bool(a.enregistreur.detenteur()) if a.enregistreur else False})
 
@@ -2102,6 +2171,10 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         dossier = self.appli.dossier_videos()
         if not chemin.lower().endswith(".mp4") or not dossier or os.path.commonpath([chemin, dossier]) != dossier:
             return self.erreur(404, "Vidéo introuvable.")
+        return self._servir_fichier(chemin, "video/mp4")
+
+    def _servir_fichier(self, chemin, type_, nom_telechargement=None):
+        """Fichier avec lecture par morceaux (Range) : vidéo des passages ou copie exportée."""
         try:
             taille = os.path.getsize(chemin)
             f = open(chemin, "rb")
@@ -2125,7 +2198,9 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                 code = 206
             self.send_response(code)
             self.entetes_cors()
-            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Content-Type", type_)
+            if nom_telechargement:
+                self.send_header("Content-Disposition", f'attachment; filename="{nom_telechargement}"')
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(fin - debut + 1))
             if code == 206:
@@ -2143,6 +2218,104 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(bloc)
                 reste -= len(bloc)
+
+    # --- export encadré (avis juridique du 28/12/2026 : loi caméras art. 9, RGPD art. 5.2, 25, 32) ----------
+    MOTIFS_EXPORT = {"police": ("Police ou justice (plainte, réquisition)", 365),
+                     "preuve": ("Preuve d'un vol ou d'un sinistre (assurance, avocat)", 365),
+                     "acces": ("Droit d'accès d'une personne filmée", 30)}
+
+    def exporter(self, c, jid):
+        """Sort une photo ou une vidéo du système, pour un motif prévu : l'original est gelé à part (empreinte
+        SHA-256), une copie filigranée (qui, quand, référence) est préparée, tout est inscrit au registre."""
+        a = self.appli
+        if not self.droit(c, "exporter"):
+            return
+        if not c.get("dfa"):
+            return self.erreur(403, "Exporter demande la double authentification : activez-la dans FluxLite (Compte › "
+                               "Sécurité du compte Flux), puis reconnectez-vous.", statut="deux_facteurs_requis")
+        d = self.corps()
+        motif = str(d.get("motif", ""))
+        if motif not in self.MOTIFS_EXPORT:
+            return self.erreur(400, "Choisissez un motif : police, preuve ou droit d'accès.")
+        reference = str(d.get("reference", "")).strip()[:120]
+        destinataire = str(d.get("destinataire", "")).strip()[:120]
+        if motif == "police" and not reference:
+            return self.erreur(400, "Indiquez le numéro de procès-verbal ou de plainte.")
+        if not d.get("avertissement_accepte"):
+            return self.erreur(400, "Lisez et acceptez l'avertissement avant d'exporter.")
+        try:
+            jid = int(jid)
+        except (TypeError, ValueError):
+            return self.erreur(404, "Élément introuvable.")
+        r = a.comptes.clip_journal(jid)
+        if not r or r["camera"] not in a.noms_autorises_journal(c):
+            return self.erreur(404, "Élément introuvable.")
+        dossier = a.dossier_preuves()
+        if not dossier:
+            return self.erreur(503, "Dossier des preuves indisponible sur ce PC.")
+        os.makedirs(dossier, exist_ok=True)
+        if r["clip"]:
+            source, type_ = os.path.realpath(r["clip"]), "video"
+            if not os.path.isfile(source):
+                return self.erreur(410, "Vidéo effacée du PC : elle ne peut plus être exportée.")
+        else:
+            p_ = a.comptes.photo_brute(jid)
+            if not p_ or not p_["photo"]:
+                return self.erreur(404, "Rien à exporter pour cet élément (ni vidéo ni photo).")
+            source, type_ = None, "photo"
+        t = time.time()
+        eid = a.comptes.ajouter_export(heure=t, compte_id=int(c["id"]), mail=c.get("mail", ""),
+                                       nom=(c.get("prenom", "") + " " + c.get("nom", "")).strip(), journal_id=jid,
+                                       camera=r["camera"], type=type_, motif=motif, reference=reference,
+                                       destinataire=destinataire, empreinte="", original="", copie="",
+                                       fin_conservation=t + self.MOTIFS_EXPORT[motif][1] * 86400)
+        ext = "mp4" if type_ == "video" else "jpg"
+        original = os.path.join(dossier, f"export_{eid:05d}_original.{ext}")
+        copie = os.path.join(dossier, f"export_{eid:05d}_copie.{ext}")
+        import hashlib
+        import shutil
+        try:
+            if type_ == "video":
+                shutil.copy2(source, original)       # gel : hors du ménage des vidéos
+            else:
+                with open(original, "wb") as f:
+                    f.write(bytes(p_["photo"]))
+            with open(original, "rb") as f:
+                empreinte = hashlib.sha256(f.read()).hexdigest()
+            quand = time.strftime("%d/%m/%Y %H:%M", time.localtime(t))
+            lignes = [f"EXPORT n° {eid} · {c.get('mail', '')} · {quand}",
+                      f"{self.MOTIFS_EXPORT[motif][0].split(' (')[0]}" + (f" · réf. {reference}" if reference else "")
+                      + f" · original SHA-256 {empreinte[:16]}…"]
+            from .export import filigraner_image, filigraner_video
+            if type_ == "video":
+                filigraner_video(original, copie, lignes)
+            else:
+                filigraner_image(original, copie, lignes)
+        except Exception as e:  # noqa: BLE001
+            a.comptes.maj_export(eid, efface_le=time.time(), empreinte="echec")
+            return self.erreur(500, f"Export impossible : {e}")
+        a.comptes.maj_export(eid, empreinte=empreinte, original=original, copie=copie)
+        a.journal_acces(c, "export", f"{r['camera']} · {motif}" + (f" · {reference}" if reference else "")
+                        + (f" · pour {destinataire}" if destinataire else "") + f" · n° {eid}")
+        self.json({"ok": True, "id": eid, "type": type_, "empreinte": empreinte, "motif": motif,
+                   "fichier": f"exports/{eid}/fichier", "partage_permis": motif in ("police", "acces"),
+                   "effacer_telephone_apres_jours": 7,
+                   "message": "Export inscrit au registre. L'original est gelé sur le PC Flux avec son empreinte."})
+
+    def fichier_export(self, c, eid):
+        try:
+            e = self.appli.comptes.export(int(eid))
+        except (TypeError, ValueError):
+            e = None
+        # seule la personne qui a exporté (ou le détenteur) récupère la copie
+        if not e or e["efface_le"] or (int(e["compte_id"]) != int(c["id"]) and c.get("role") != "detenteur"):
+            return self.erreur(404, "Export introuvable.")
+        chemin = os.path.realpath(e["copie"])
+        dossier = self.appli.dossier_preuves()
+        if not dossier or os.path.commonpath([chemin, os.path.realpath(dossier)]) != os.path.realpath(dossier):
+            return self.erreur(404, "Export introuvable.")
+        nom = f"flux_export_{int(eid):05d}.{'mp4' if e['type'] == 'video' else 'jpg'}"
+        return self._servir_fichier(chemin, "video/mp4" if e["type"] == "video" else "image/jpeg", nom)
 
     def attente(self, c):
         """Attente longue (jusqu'à 50 s) des nouvelles alertes : utilisée par le service de notifications du

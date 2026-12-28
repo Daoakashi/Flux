@@ -34,6 +34,7 @@ DROITS = {
     "commandes": "Allumer ou éteindre les caméras, lancer une vidéo",
     "armement": "Armer et désarmer l'alarme",
     "reglages": "Voir les réglages et l'état du PC",
+    "exporter": "Exporter photos et vidéos (police, preuve, droit d'accès)",
 }
 ROLES = {"detenteur": "Détenteur", "admin": "Administrateur", "membre": "Membre"}
 STATUTS = {"hors_ligne": "Serveur injoignable", "attente": "En attente d'activation (bêta fermée)",
@@ -418,11 +419,13 @@ class Enregistreur:
     def compte_depuis(d):
         role = d.get("role", "membre")
         droits = droits_complets() if role in ("detenteur", "admin") else dict(d.get("droits") or {})
+        # « exporter » : jamais implicite pour un admin, jamais pour un membre (le serveur Flux décide, le PC vérifie)
+        droits["exporter"] = role == "detenteur" or (role == "admin" and bool((d.get("droits") or {}).get("exporter")))
         nom = str(d.get("nom") or d.get("email") or "")
         return {"id": int(d.get("sub") or d.get("id")), "mail": d.get("email", ""), "prenom": nom, "nom": "",
                 "role": role, "droits": droits, "rev": int(d.get("rev", 0)), "statut": "actif",
                 "pilotage": bool(droits.get("pilotage")), "admin": role in ("detenteur", "admin"),
-                "ep": int(d.get("ep", 0))}
+                "ep": int(d.get("ep", 0)), "dfa": bool(d.get("dfa"))}
 
     def compte_actuel(self, compte):
         """Droits à jour d'un compte connecté (liste d'accès fraîche), ou None s'il n'a plus accès."""
