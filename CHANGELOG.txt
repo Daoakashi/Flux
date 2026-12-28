@@ -1,3 +1,20 @@
+Beta Version 0.16.3 beta (bêta fermée)
++ Exporter une photo ou une vidéo (police, preuve, droit d'accès), comme sur les enregistreurs du marché, mais encadré
+  - Droit « Exporter » à part : le propriétaire l'a toujours, un administrateur seulement si on le lui donne, un
+    membre jamais. Double authentification obligatoire.
+  - Motif obligatoire (police ou justice avec n° de PV, preuve d'un vol ou d'un sinistre, droit d'accès d'une
+    personne filmée) et avertissement à accepter.
+  - L'original est gelé dans le dossier « preuves » avec son empreinte SHA-256 (hors du ménage des vidéos) ; la copie
+    porte un filigrane (n° d'export, compte, date, motif, empreinte).
+  - Registre des exports sur le PC (qui, quand, motif, référence, destinataire), lisible par le propriétaire et les
+    administrateurs ; noté aussi dans le journal des accès. Fichiers effacés à la fin de la procédure (1 an, 30 jours
+    pour un droit d'accès).
++ Conservation plafonnée (loi caméras) : vidéos 7 jours par défaut, 90 jours au plus ; « sans limite » n'existe plus
+  (un ancien réglage « 0 » devient 30 jours). Ménage automatique toutes les 6 heures.
++ « Interdire les captures d'écran dans FluxLite » (activé par défaut) : un membre ne peut plus le désactiver.
++ Avec FluxLite 2.3 : nouvelles conditions d'utilisation (2026-12) et suppression du compte depuis l'application.
++ Documents juridiques mis à jour (accord de sous-traitance, politique de confidentialité, conditions, CGV).
+
 Beta Version 0.16.2 beta (bêta fermée)
 + IVS (flèches de franchissement) plus fiable et plus clair
   - Passages ratés corrigés : une personne repérée tard (déjà au milieu de la flèche), masquée un instant ou qui

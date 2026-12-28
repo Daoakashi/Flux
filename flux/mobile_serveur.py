@@ -1264,6 +1264,8 @@ class ServeurFluxLite:
                 except OSError:
                     pass
             self.comptes.maj_export(e["id"], efface_le=t)
+        # le registre lui-même : un an après l'effacement des fichiers
+        self.comptes._x("DELETE FROM exports WHERE efface_le IS NOT NULL AND efface_le < ?", (t - 365 * 86400,))
 
     def dossier_videos(self):
         """Dossier où Flux range les vidéos des passages (seul endroit d'où un clip peut être servi)."""

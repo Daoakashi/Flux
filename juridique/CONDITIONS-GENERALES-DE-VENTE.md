@@ -83,11 +83,13 @@ Le Prestataire est tenu d'une obligation de moyens. Sa responsabilité est limit
 - d'une utilisation de la Solution contraire à la loi ou aux présentes conditions ;
 - d'une panne du matériel ou du réseau du Client.
 
-Ces limites ne s'appliquent pas en cas de dol, de faute grave ou de dommage corporel.
+**Images exportées.** La fonction « Exporter » de Flux permet au Client, et aux personnes à qui il en donne le droit, de sortir une photo ou une vidéo pour un motif prévu (police ou justice, preuve d'un dommage, droit d'accès d'une personne filmée). Le Prestataire ne voit pas ces fichiers et n'en contrôle pas l'usage. Le Client, responsable du traitement, répond de l'usage des images exportées par lui-même, son personnel et les personnes qu'il autorise ; il garantit le Prestataire contre toute réclamation d'un tiers liée à cet usage, sauf si le dommage résulte d'un défaut de la Solution.
+
+Ces limites ne s'appliquent pas en cas de dol, de faute grave ou de dommage corporel, ni lorsque la loi interdit de limiter la responsabilité.
 
 ## 9. Données personnelles
 
-Lorsqu'il intervient sur les données du Client (installation, maintenance à distance), le Prestataire agit comme **sous-traitant** selon l'accord de sous-traitance (`ACCORD-SOUS-TRAITANCE-RGPD.md`), qui fait partie du contrat. En dehors de ces interventions, il n'a pas accès aux images ni aux données du Client.
+Pour les comptes Flux des utilisateurs du Client (serveur Flux) et lorsqu'il intervient sur les données du Client (installation, maintenance à distance), le Prestataire agit comme **sous-traitant** selon l'accord de sous-traitance (`ACCORD-SOUS-TRAITANCE-RGPD.md`), qui fait partie du contrat. Il n'a pas accès aux images, aux vidéos ni aux exports du Client, qui restent sur le PC Flux.
 
 ## 10. Durée et résiliation
 
