@@ -5,7 +5,7 @@ import time
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainterPath, QPen, QPolygonF
 
-from .ivs import LARGEUR_DEFAUT, MAX_FLECHES, copie_fleche, fleches_options
+from .ivs import FIN, LARGEUR_DEFAUT, MAX_FLECHES, SuiviFleches, copie_fleche, fleches_options
 from .theme import C
 
 ORANGE = "#F97316"
@@ -268,6 +268,19 @@ class EditeurFleches:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fond)
             p.drawPolygon(couloir)
+            # zone de départ (côté A, en vert) et zone d'arrivée (côté B, en orange) : la règle se voit
+            if self.actif or choisie:
+                def bande(t0, t1, couleur, alpha):
+                    q = QPolygonF([QPointF(a.x() + dx * t0 + nx * demi, a.y() + dy * t0 + ny * demi),
+                                   QPointF(a.x() + dx * t1 + nx * demi, a.y() + dy * t1 + ny * demi),
+                                   QPointF(a.x() + dx * t1 - nx * demi, a.y() + dy * t1 - ny * demi),
+                                   QPointF(a.x() + dx * t0 - nx * demi, a.y() + dy * t0 - ny * demi)])
+                    c_ = QColor(couleur)
+                    c_.setAlpha(alpha)
+                    p.setBrush(c_)
+                    p.drawPolygon(q)
+                bande(0.0, SuiviFleches.DEPART, "#22C55E", 46)
+                bande(FIN, 1.0, ORANGE, 52)
         # trait (avec un liseré sombre pour rester lisible sur n'importe quelle image)
         epaisseur = 4.5 if (choisie or flash) else 3.2
         tete = 16.0

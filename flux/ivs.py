@@ -93,30 +93,85 @@ def distance_cadre(f, box, w=1.0, h=1.0):
 
 
 class SuiviFleches:
-    """État de chaque personne suivie vis-à-vis de chaque flèche (dans le fil d'analyse d'une caméra)."""
+    """Avancement de chaque personne suivie le long de chaque flèche (dans le fil d'analyse d'une caméra).
+
+    Règle : une personne déclenche la flèche quand, dans le couloir, elle a été vue assez près de A (avancement
+    ≤ DEPART) puis atteint le dernier tiers (≥ FIN) en ayant avancé d'au moins PROGRES_MIN dans le sens A → B.
+    Tout le trajet de la piste compte, y compris avant qu'elle soit confirmée ; une piste qui change de numéro
+    (personne masquée un instant) reprend l'avancement de l'ancienne ; une personne qui revient côté A peut
+    déclencher de nouveau. Deux personnes qui passent ensemble déclenchent chacune (pas de fusion par position :
+    tout le monde déclenche au même endroit, à la fin de la flèche) ; un changement de numéro de piste ne fait pas de
+    doublon car la nouvelle piste hérite aussi de « déjà signalée »."""
+
+    DEPART = 0.45          # vue au plus à 45 % de la flèche…
+    PROGRES_MIN = 0.30     # …et avancée d'au moins 30 % de sa longueur vers B
+    HERITAGE_S = 3.0       # une piste perdue depuis moins de 3 s peut transmettre son avancement…
+    HERITAGE_DIST = 0.25   # …à une nouvelle piste apparue à moins de 25 % de la largeur de l'image (masquée ~1 s en marchant)
 
     def __init__(self):
-        self.etats = {}  # (piste, nom de flèche) -> "A" (vue près de A) ou "fait" (franchissement signalé)
+        self.etats = {}    # (piste, flèche) -> {"tmin", "fait", "point", "vu", "n"}
+        self.perdus = []   # [(flèche, état, instant)] pistes disparues récemment
 
-    def mettre_a_jour(self, piste_id, box, fleches, w, h):
-        """box : cadre de la personne (x1, y1, x2, y2 en 0-1). Renvoie les flèches franchies à cet instant."""
+    @staticmethod
+    def _dans_couloir(f, x, y, demi_l, w, h):
+        t, d = position(f, x, y, w, h)
+        return -0.15 <= t <= 1.15 and d <= f["largeur"] + demi_l, t
+
+    def mettre_a_jour(self, piste_id, box, fleches, w, h, historique=None, maintenant=None):
+        """box : cadre actuel (x1, y1, x2, y2 en 0-1). historique : [(x, y, t)] des centres en pixels depuis la
+        naissance de la piste (Piste.centres). Renvoie les flèches franchies à cet instant."""
+        import time as _t
+        maintenant = _t.monotonic() if maintenant is None else maintenant
         franchies = []
+        W, H = max(w, 1e-9), max(h, 1e-9)
         x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+        demi_l = max(0.0, (box[2] - box[0]) / 2) * 0.5  # tolérance : un quart de la largeur du cadre
+        points = [(px / W, py / H) for px, py, *_ in (historique or [])]
         for f in fleches:
             cle = (piste_id, f["nom"])
-            etat = self.etats.get(cle)
-            if etat == "fait":
-                continue
-            t, _ = position(f, x, y, w, h)  # avancement le long de la flèche : centre du cadre
-            if distance_cadre(f, box, w, h) > f["largeur"]:
-                continue  # hors du couloir : rien ne change (l'analyse peut sauter quelques images)
-            if t <= DEBUT:
-                self.etats[cle] = "A"
-            elif t >= FIN and etat == "A":
-                self.etats[cle] = "fait"
-                franchies.append(f)
+            e = self.etats.get(cle)
+            if e is None:
+                e = {"tmin": None, "fait": False, "point": (x, y), "vu": maintenant, "n": 0}
+                self._heriter(f, e, points[0] if points else (x, y), maintenant)
+                self.etats[cle] = e
+            # points du trajet pas encore vus (analyse espacée, piste confirmée après coup), puis l'instant présent
+            nouveaux = points[e["n"]:] if points else []
+            e["n"] = len(points)
+            dedans_maintenant = distance_cadre(f, box, w, h) <= f["largeur"]
+            for (px, py) in nouveaux + [(x, y)]:
+                ok, t = self._dans_couloir(f, px, py, demi_l, w, h)
+                if (px, py) == (x, y):
+                    ok = ok or dedans_maintenant
+                if not ok:
+                    continue
+                if e["fait"]:
+                    if t <= DEBUT:   # revenue côté A : un nouveau passage pourra compter
+                        e["fait"], e["tmin"] = False, t
+                    continue
+                e["tmin"] = t if e["tmin"] is None else min(e["tmin"], t)
+                if t >= FIN and e["tmin"] <= self.DEPART and t - e["tmin"] >= self.PROGRES_MIN:
+                    e["fait"] = True
+                    franchies.append(f)
+            e["point"], e["vu"] = (x, y), maintenant
         return franchies
 
-    def oublier(self, pistes_actives):
+    def _heriter(self, f, e, point, maintenant):
+        meilleur = None
+        for nom, ancien, quand in self.perdus:
+            if nom != f["nom"] or maintenant - quand > self.HERITAGE_S:
+                continue
+            d = math.hypot(point[0] - ancien["point"][0], point[1] - ancien["point"][1])
+            if d <= self.HERITAGE_DIST and (meilleur is None or d < meilleur[0]):
+                meilleur = (d, ancien)
+        if meilleur:
+            e["tmin"], e["fait"] = meilleur[1]["tmin"], meilleur[1]["fait"]
+
+    def oublier(self, pistes_actives, maintenant=None):
+        import time as _t
+        maintenant = _t.monotonic() if maintenant is None else maintenant
         actives = set(pistes_actives)
+        for (pid, nom), e in self.etats.items():
+            if pid not in actives:
+                self.perdus.append((nom, e, e["vu"]))
+        self.perdus = [x for x in self.perdus if maintenant - x[2] <= self.HERITAGE_S]
         self.etats = {k: v for k, v in self.etats.items() if k[0] in actives}

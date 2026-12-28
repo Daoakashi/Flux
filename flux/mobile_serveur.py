@@ -472,6 +472,8 @@ class Comptes:
             for nom, definition in COLONNES_COMPTES.items():
                 if nom not in colonnes:
                     self._c.execute(f"ALTER TABLE comptes ADD COLUMN {nom} {definition}")
+            if "clip" not in {r[1] for r in self._c.execute("PRAGMA table_info(journal)")}:
+                self._c.execute("ALTER TABLE journal ADD COLUMN clip TEXT")   # vidéo du passage (Flux 0.16.2)
             self._c.commit()
 
     def _x(self, sql, args=(), commit=True):
@@ -670,9 +672,13 @@ class Comptes:
         self._x("DELETE FROM sessions WHERE compte_id = ? AND id != ?", (cid, sauf or -1))
 
     # --- journal ---------------------------------------------------------------------
-    def ajouter_journal(self, heure, camera, texte, niveau, prioritaire, photo):
-        return self._x("INSERT INTO journal (heure, camera, texte, niveau, prioritaire, photo) VALUES (?,?,?,?,?,?)",
-                       (heure, camera, texte[:500], niveau, int(prioritaire), photo)).lastrowid
+    def ajouter_journal(self, heure, camera, texte, niveau, prioritaire, photo, clip=None):
+        return self._x("INSERT INTO journal (heure, camera, texte, niveau, prioritaire, photo, clip) "
+                       "VALUES (?,?,?,?,?,?,?)",
+                       (heure, camera, texte[:500], niveau, int(prioritaire), photo, clip)).lastrowid
+
+    def clip_journal(self, jid):
+        return self._un("SELECT camera, clip FROM journal WHERE id = ?", (jid,))
 
     def journal(self, cameras, avant=None, apres=None, limite=50, camera=None):
         if not cameras:
@@ -689,7 +695,8 @@ class Comptes:
             cond.append("id > ?")
             args.append(int(apres))
         ordre = "ASC" if apres is not None else "DESC"
-        return self._tous(f"SELECT id, heure, camera, texte, niveau, prioritaire, photo IS NOT NULL AS photo "
+        return self._tous(f"SELECT id, heure, camera, texte, niveau, prioritaire, photo IS NOT NULL AS photo, "
+                          f"clip IS NOT NULL AS clip "
                           f"FROM journal WHERE {' AND '.join(cond)} ORDER BY id {ordre} LIMIT ?",
                           (*args, max(1, min(200, int(limite)))))
 
@@ -1204,6 +1211,13 @@ class ServeurFluxLite:
         except Exception:  # noqa: BLE001
             return ""
 
+    def dossier_videos(self):
+        """Dossier où Flux range les vidéos des passages (seul endroit d'où un clip peut être servi)."""
+        try:
+            return os.path.realpath(os.path.join(self.reglages.dossier_sortie(), "videos"))
+        except Exception:  # noqa: BLE001 — réglages sans dossier (essais)
+            return getattr(self, "_dossier_videos", "")
+
     def infos_enregistreur(self):
         return {"nom": self.nom, "version": self.version_flux, "adresses": adresses_locales(),
                 "port": self.port_actif, "cameras": [c["nom"] for c in self.fournisseur.cameras()]}
@@ -1475,8 +1489,13 @@ class ServeurFluxLite:
                 return
             try:
                 photo = miniature(e.get("jpeg")) if e["niveau"] == "alerte" else None
-                jid = self.comptes.ajouter_journal(time.time(), e["source"], e.get("texte", ""), e["niveau"],
-                                                   bool(e.get("prioritaire")), photo)
+                info = e.get("video") or {}
+                clip = info.get("chemin") if e["niveau"] == "video" and not info.get("erreur") else None
+                texte = e.get("texte", "")
+                if clip:
+                    texte = f"Vidéo du passage : {info.get('texte') or 'passage'} ({float(info.get('duree') or 0):.0f} s)"
+                jid = self.comptes.ajouter_journal(time.time(), e["source"], texte, e["niveau"],
+                                                   bool(e.get("prioritaire")), photo, clip)
                 with self._nouveau:
                     self._dernier_id = jid
                     self._nouveau.notify_all()
@@ -1514,6 +1533,27 @@ class ServeurFluxLite:
         return list(dr.get("cameras") or [])
 
     # --- anti-force brute ---------------------------------------------------------------------
+    def journal_acces_vignette(self, compte, nom):
+        cle = (compte.get("id"), nom)
+        t = time.time()
+        vus = self.__dict__.setdefault("_vignettes_notees", {})
+        if t - vus.get(cle, 0) >= 900:
+            vus[cle] = t
+            if len(vus) > 5000:
+                vus.clear()
+            self.journal_acces(compte, "direct", f"{nom} (images)")
+
+    def trop_de_defis(self, ip):
+        """Au plus 30 défis par adresse et par 2 minutes : on ne peut pas épuiser les défis pour bloquer les autres."""
+        t = time.time()
+        with self._echecs_lock:
+            vus = [x for x in self.__dict__.setdefault("_defis_ip", {}).get(ip, []) if t - x < 120]
+            vus.append(t)
+            self._defis_ip[ip] = vus[-40:]
+            if len(self._defis_ip) > 5000:
+                self._defis_ip.clear()
+            return len(vus) > 30
+
     def bloque(self, *cles):
         t = time.time()
         with self._echecs_lock:
@@ -1806,6 +1846,8 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                 if not self.droit(compte, "direct"):
                     return
                 if p[5] == "image":
+                    # vignettes : notées une fois par caméra et par quart d'heure (loi caméras : qui a regardé quoi)
+                    self.appli.journal_acces_vignette(compte, nom)
                     return self.image(nom)
                 if p[5] == "flux":
                     self.appli.journal_acces(compte, "direct", nom)
@@ -1820,6 +1862,13 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                     return
                 self.appli.journal_acces(compte, "photo", p[4])
                 return self.photo(compte, p[4])
+            if len(p) == 6 and p[3] == "journal" and p[5] == "clip" and methode in ("GET", "HEAD"):
+                if not self.droit(compte, "journal"):
+                    return
+                if methode == "GET" and not self.headers.get("Range", "").startswith("bytes=") or \
+                        self.headers.get("Range", "").startswith("bytes=0-"):
+                    self.appli.journal_acces(compte, "video", p[4])
+                return self.clip(compte, p[4])
             if route == "alertes/attente" and methode == "GET":
                 if not self.droit(compte, "alertes"):
                     return
@@ -1865,7 +1914,7 @@ class _Gestionnaire(BaseHTTPRequestHandler):
 
     def defi(self):
         a = self.appli
-        if a.bloque(f"ip:{self.ip}"):
+        if a.bloque(f"ip:{self.ip}") or a.trop_de_defis(self.ip):
             return self.erreur(429, "Trop de tentatives : réessayez dans quelques minutes.")
         try:
             d = a.enregistreur.nouveau_defi()
@@ -1938,6 +1987,10 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                 return self.erreur(404, "Caméra introuvable ou non autorisée.")
         elif cle not in LIBELLES_PILOTAGE:
             return self.erreur(400, "Ce réglage ne peut pas être piloté à distance.")
+        elif (c.get("droits") or {}).get("cameras") != "*" and c.get("role") not in ("detenteur", "admin"):
+            # réglage de tout le site (détection, horaire, notifications…) : pas pour qui n'a que certaines caméras
+            return self.erreur(403, "Ce réglage concerne toutes les caméras : il faut l'accès à toutes les caméras.",
+                               statut="droit")
         self.appli.journal_acces(c, "reglage", f"{cle}={valeur}" + (f" ({camera})" if camera else ""))
         etat = self.appli.pilote.demander("regler", cle=cle, valeur=valeur, camera=camera, cameras=autorisees,
                                           auteur=f"{c['prenom']} {c['nom']}".strip())
@@ -2028,7 +2081,7 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         lignes = self.appli.comptes.journal(noms, self.q.get("avant"), None, self.q.get("limite", 50), camera)
         for l_ in lignes:
             l_["camera_id"] = id_camera(l_["camera"])
-            l_["prioritaire"], l_["photo"] = bool(l_["prioritaire"]), bool(l_["photo"])
+            l_["prioritaire"], l_["photo"], l_["clip"] = bool(l_["prioritaire"]), bool(l_["photo"]), bool(l_.get("clip"))
         self.json({"journal": lignes, "dernier": self.appli.comptes.dernier_journal()})
 
     def photo(self, c, jid):
@@ -2036,6 +2089,60 @@ class _Gestionnaire(BaseHTTPRequestHandler):
         if not r or not r["photo"] or r["camera"] not in self.appli.noms_autorises_journal(c):
             return self.erreur(404, "Photo introuvable.")
         self._envoyer(200, bytes(r["photo"]), "image/jpeg", {"Cache-Control": "private, max-age=86400"})
+
+    def clip(self, c, jid):
+        """Vidéo d'un passage (MP4), avec lecture par morceaux (en-tête Range) : démarre sans tout télécharger."""
+        try:
+            r = self.appli.comptes.clip_journal(int(jid))
+        except (TypeError, ValueError):
+            r = None
+        if not r or not r["clip"] or r["camera"] not in self.appli.noms_autorises_journal(c):
+            return self.erreur(404, "Vidéo introuvable.")
+        chemin = os.path.realpath(r["clip"])
+        dossier = self.appli.dossier_videos()
+        if not chemin.lower().endswith(".mp4") or not dossier or os.path.commonpath([chemin, dossier]) != dossier:
+            return self.erreur(404, "Vidéo introuvable.")
+        try:
+            taille = os.path.getsize(chemin)
+            f = open(chemin, "rb")
+        except OSError:
+            return self.erreur(410, "Vidéo effacée (espace disque ou durée de conservation).")
+        with f:
+            debut, fin, code = 0, taille - 1, 200
+            m = re.match(r"^bytes=(\d*)-(\d*)$", self.headers.get("Range", "").strip())
+            if m and (m.group(1) or m.group(2)):
+                if m.group(1):
+                    debut = int(m.group(1))
+                    fin = min(int(m.group(2)), taille - 1) if m.group(2) else taille - 1
+                else:  # « bytes=-N » : les N derniers octets
+                    debut = max(0, taille - int(m.group(2)))
+                if debut > fin or debut >= taille:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{taille}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                code = 206
+            self.send_response(code)
+            self.entetes_cors()
+            self.send_header("Content-Type", "video/mp4")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(fin - debut + 1))
+            if code == 206:
+                self.send_header("Content-Range", f"bytes {debut}-{fin}/{taille}")
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            f.seek(debut)
+            reste = fin - debut + 1
+            while reste > 0:
+                bloc = f.read(min(65536, reste))
+                if not bloc:
+                    break
+                self.wfile.write(bloc)
+                reste -= len(bloc)
 
     def attente(self, c):
         """Attente longue (jusqu'à 50 s) des nouvelles alertes : utilisée par le service de notifications du
@@ -2056,6 +2163,6 @@ class _Gestionnaire(BaseHTTPRequestHandler):
                 break
         for l_ in lignes:
             l_["camera_id"] = id_camera(l_["camera"])
-            l_["prioritaire"], l_["photo"] = bool(l_["prioritaire"]), bool(l_["photo"])
+            l_["prioritaire"], l_["photo"], l_["clip"] = bool(l_["prioritaire"]), bool(l_["photo"]), bool(l_.get("clip"))
         dernier = lignes[-1]["id"] if lignes else depuis
         self.json({"evenements": lignes, "dernier": dernier})

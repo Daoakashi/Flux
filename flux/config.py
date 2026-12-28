@@ -313,7 +313,12 @@ SCHEMA = [
     R("alertes.liste_noire", "alertes", "Alerte prioritaire pour la liste noire", "bool", True,
       "Une personne ou une plaque en liste noire déclenche toujours une alerte, envoyée immédiatement "
       "(sans délai anti-spam) par mail et par notification."),
-    R("mail.actif", "alertes", "Envoyer des mails", "bool", False, groupe="Mail"),
+    R("mail.serveur_flux", "alertes", "Alertes par mail via le serveur Flux", "bool", True,
+      "Rien à régler : le serveur Flux envoie chaque alerte par mail aux personnes qui ont le droit « alertes » sur la "
+      "caméra (chacune peut l'activer ou le couper dans FluxLite). Le mail dit quoi, où et quand, sans photo : les "
+      "images restent sur ce PC. Même délai entre deux mails que ci-dessous.", groupe="Mail"),
+    R("mail.actif", "alertes", "Envoyer aussi par ma propre messagerie (SMTP)", "bool", False,
+      "Facultatif : un compte mail à vous (Gmail…), réglé ci-dessous, qui peut joindre la photo."),
     R("mail.serveur", "alertes", "Serveur SMTP", "texte", "smtp.gmail.com"),
     R("mail.port", "alertes", "Port", "int", 465, "", None, 1, 65535, 1),
     R("mail.securite", "alertes", "Sécurité", "choix", "SSL", "",

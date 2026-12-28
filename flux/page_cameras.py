@@ -445,10 +445,12 @@ class PageFlux(QWidget):
         col.addSpacing(4)
         col.addWidget(separateur())
         col.addWidget(etiquette("IVS · FRANCHISSEMENT", "section"))
-        col.addWidget(etiquette("Tracez une flèche sur l'image, du point A vers le point B : une personne dont le "
-                                "cadre touche la flèche et qui va du côté de A jusqu'au bout B est signalée (le sens "
-                                "inverse ne déclenche rien). Ex. A « Rayon » → B « Sortie de secours ». La détection "
-                                "doit être active."))
+        col.addWidget(etiquette("1. « Tracer des flèches », puis glissez sur l'image dans le SENS du passage à "
+                                "surveiller, de A vers B (ex. A « Rayon » → B « Sortie de secours »).\n"
+                                "2. Une personne qui part de la zone verte (côté A) et arrive dans la zone orange "
+                                "(côté B) est signalée. Le sens inverse ne déclenche rien.\n"
+                                "3. Élargissez la zone si des passages sont ratés, rétrécissez-la si elle touche "
+                                "une allée voisine. La détection doit être active."))
         self.b_tracer = Bouton("Tracer des flèches", "discret", "fleche")
         self.b_tracer.setCheckable(True)
         self.b_tracer.setToolTip("Glissez sur l'image de A vers B. Tirez un bout pour le déplacer, le trait pour "
@@ -475,6 +477,18 @@ class PageFlux(QWidget):
         self.case_alarme = QCheckBox("Activer l'alarme (alerte + son sur ce PC)")
         self.case_alarme.toggled.connect(lambda c: self._modifier_fleche(alarme=bool(c)))
         g.addWidget(self.case_alarme, 2, 0, 1, 2)
+        from PySide6.QtWidgets import QSlider
+        self.curseur_largeur = QSlider(Qt.Orientation.Horizontal)
+        self.curseur_largeur.setRange(3, 40)
+        self.curseur_largeur.setToolTip("Largeur de la zone autour de la flèche dans laquelle une personne est suivie.")
+        self.lbl_largeur = QLabel("")
+        self.curseur_largeur.valueChanged.connect(lambda v_: self.lbl_largeur.setText(f"{v_ * 2} %"))
+        self.curseur_largeur.sliderReleased.connect(lambda: self._modifier_fleche(largeur=self.curseur_largeur.value() / 100))
+        g.addWidget(QLabel("Largeur de la zone"), 3, 0)
+        hl = QHBoxLayout()
+        hl.addWidget(self.curseur_largeur, 1)
+        hl.addWidget(self.lbl_largeur)
+        g.addLayout(hl, 3, 1)
         g.setColumnStretch(1, 1)
         col.addWidget(self.w_fleche)
         h = Rangee(espacement=6)
@@ -524,6 +538,10 @@ class PageFlux(QWidget):
         self.case_alarme.blockSignals(True)
         self.case_alarme.setChecked(bool(f and f["alarme"]))
         self.case_alarme.blockSignals(False)
+        self.curseur_largeur.blockSignals(True)
+        self.curseur_largeur.setValue(int(round((f["largeur"] if f else 0.12) * 100)))
+        self.curseur_largeur.blockSignals(False)
+        self.lbl_largeur.setText(f"{self.curseur_largeur.value() * 2} %")
 
     def _fleches_changees(self, fleches):
         self.o["fleches"] = [dict(f) for f in fleches]

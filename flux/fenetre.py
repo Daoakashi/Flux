@@ -1244,7 +1244,8 @@ class FenetrePrincipale(QMainWindow):
             self.toast("Envoi du journal en cours…")
 
     def _alerte_mail(self, source, texte, jpeg, prioritaire=False):
-        if not self.cfg.get("mail.actif"):
+        par_serveur = bool(self.cfg.get("mail.serveur_flux"))
+        if not self.cfg.get("mail.actif") and not par_serveur:
             return
         maintenant = time.time()
         if prioritaire or maintenant - self.dernier_mail.get(source, 0) >= self.cfg.get("mail.delai") * 60:
@@ -1253,11 +1254,35 @@ class FenetrePrincipale(QMainWindow):
             if ignorees:
                 corps += (f"\n{ignorees} autre(s) alerte(s) pendant le délai d'attente "
                           f"({self.cfg.get('mail.delai'):g} min) n'ont pas déclenché de mail.\n")
-            pieces = [(f"{slug(source)}_{datetime.now():%H%M%S}.jpg", jpeg)] if jpeg and self.cfg.get("mail.photo") else []
-            self.mailer.envoyer(f"[{identite(self.cfg)['nom']}] {texte} - {source}", corps, pieces)
+            if self.cfg.get("mail.actif"):
+                pieces = [(f"{slug(source)}_{datetime.now():%H%M%S}.jpg", jpeg)] if jpeg and self.cfg.get("mail.photo") else []
+                self.mailer.envoyer(f"[{identite(self.cfg)['nom']}] {texte} - {source}", corps, pieces)
+            if par_serveur:
+                self._alerte_par_serveur(source, texte + (f" (+{ignorees} autre(s) pendant le délai)" if ignorees else ""),
+                                         prioritaire)
             self.dernier_mail[source] = maintenant
         else:
             self.supprimees[source] = self.supprimees.get(source, 0) + 1
+
+    def _alerte_par_serveur(self, source, texte, prioritaire):
+        """Le serveur Flux envoie le mail (bot) aux personnes autorisées : requête signée par la clé de ce PC."""
+        serveur = getattr(self.page_mobile, "serveur", None)
+        enreg = getattr(serveur, "enregistreur", None) if serveur is not None else None
+        if enreg is None or enreg.statut != "active":
+            return
+        from .taches import en_arriere_plan
+
+        def fini(r):
+            n = (r or {}).get("envoyes", 0) if isinstance(r, dict) else 0
+            if n:
+                self.log_systeme(f"Alerte envoyée par mail à {n} personne(s) (serveur Flux)", "info", source)
+
+        def echec(texte_erreur):
+            self.log_systeme(f"Alerte par mail (serveur Flux) non envoyée : {texte_erreur}", "erreur", source)
+        en_arriere_plan(lambda: enreg.requete("/api/machine/alerte", {"camera": source, "texte": texte[:300],
+                                                                      "heure": int(time.time()),
+                                                                      "prioritaire": bool(prioritaire)}),
+                        fini, echec)
 
     # --- boucle d'affichage -------------------------------------------------------------------
     def _rafraichir(self):

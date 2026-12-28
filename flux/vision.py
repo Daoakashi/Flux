@@ -685,18 +685,33 @@ class Traqueur:
     def __init__(self):
         self.pistes = []
 
+    @staticmethod
+    def _prevue(p, t):
+        """Cadre où la piste devrait être à l'instant t (vitesse des dernières positions, au plus 1,5 s d'avance) :
+        deux personnes qui marchent côte à côte, masquées un instant, ne s'échangent plus leurs numéros."""
+        if len(p.centres) < 2:
+            return p.box
+        (xa, ya, ta), (xb, yb, tb) = p.centres[-min(len(p.centres), 4)], p.centres[-1]
+        if tb - ta <= 1e-3:
+            return p.box
+        dt = min(max(0.0, t - p.vue), 1.5)
+        dx, dy = (xb - xa) / (tb - ta) * dt, (yb - ya) / (tb - ta) * dt
+        return (p.box[0] + dx, p.box[1] + dy, p.box[2] + dx, p.box[3] + dy)
+
     def mettre_a_jour(self, detections, t, delai_perte):
         libres = list(range(len(self.pistes)))
         associees = []
+        prevues = {i: self._prevue(p, t) for i, p in enumerate(self.pistes)}
         for (x1, y1, x2, y2, conf) in sorted(detections, key=lambda d: -d[4]):
             box = (x1, y1, x2, y2)
             meilleur, score_max = None, 0.2
             cx, cy, diag = (x1 + x2) / 2, (y1 + y2) / 2, math.hypot(x2 - x1, y2 - y1)
             for i in libres:
                 p = self.pistes[i]
-                s = iou(box, p.box)
+                pb = prevues[i]
+                s = max(iou(box, p.box), iou(box, pb))
                 if s < 0.2:  # repli : proximité des centres (déplacements rapides, analyse espacée)
-                    px, py = (p.box[0] + p.box[2]) / 2, (p.box[1] + p.box[3]) / 2
+                    px, py = (pb[0] + pb[2]) / 2, (pb[1] + pb[3]) / 2
                     d = math.hypot(cx - px, cy - py)
                     s = 0.21 * max(0.0, 1 - d / max(diag * 0.6, 1)) if d < diag * 0.6 else 0
                 if s > score_max:
@@ -1287,7 +1302,7 @@ class Pipeline:
         """IVS : la personne a-t-elle suivi une flèche de A vers B ? (tout son cadre compte, pas seulement les pieds)"""
         W, H = max(w, 1), max(h, 1)
         cadre = (p.box[0] / W, p.box[1] / H, p.box[2] / W, p.box[3] / H)
-        for f in self.suivi_ivs.mettre_a_jour(p.id, cadre, self._fl, w, h):
+        for f in self.suivi_ivs.mettre_a_jour(p.id, cadre, self._fl, w, h, historique=p.centres):
             detail = f"Franchissement {f['nom_a']} → {f['nom_b']} ({f['nom']})"
             if f["alarme"]:
                 self.emettre(f"IVS : {self._nom_piste(p)} · {detail}", "alerte", image=frame, type_action="ivs",

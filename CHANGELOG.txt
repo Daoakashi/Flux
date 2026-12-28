@@ -1,3 +1,20 @@
+Beta Version 0.16.2 beta (bêta fermée)
++ IVS (flèches de franchissement) plus fiable et plus clair
+  - Passages ratés corrigés : une personne repérée tard (déjà au milieu de la flèche), masquée un instant ou qui
+    repasse une deuxième fois déclenche maintenant ; deux personnes qui passent ensemble déclenchent chacune.
+  - Le suivi des personnes prévoit leur mouvement : deux personnes côte à côte ne s'échangent plus leurs numéros
+    (moins de fausses « apparitions » en double).
+  - Sur l'image : zone de départ (verte, côté A) et zone d'arrivée (orange, côté B) ; largeur de la zone réglable.
++ Vidéos des passages dans FluxLite : chaque vidéo enregistrée apparaît dans le journal du téléphone et se lit
+  d'un toucher (droit « journal », lecture par morceaux, aussi par le relais 4G).
++ Alertes par mail via le serveur Flux : rien à régler sur le PC. Les personnes qui ont le droit « alertes » sur la
+  caméra reçoivent le mail (sans photo : les images restent sur le PC) ; chacune l'active ou le coupe dans FluxLite.
+  La messagerie personnelle (SMTP) reste possible en plus.
++ Sécurité (revue indépendante)
+  - Un employé qui n'a que certaines caméras ne peut plus changer les réglages de tout le site.
+  - Les vignettes sont notées dans le journal des accès (une fois par quart d'heure et par caméra).
+  - Limite des demandes de connexion par adresse (personne ne peut bloquer les connexions des autres).
+
 Beta Version 0.16.1 beta (bêta fermée)
 + L'interface web revient (https://flux.local)
   - Connexion avec votre compte Flux, le même que dans FluxLite (option « Se souvenir de moi »).
