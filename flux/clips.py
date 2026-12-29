@@ -37,9 +37,10 @@ def _sans_console():
     return {}
 
 
-def encoder(images, chemin, fps):
-    """Écrit une liste d'images BGR (même taille) en MP4. Renvoie (chemin, compatible_telephone)."""
-    h, w = images[0].shape[:2]
+def encoder(images, chemin, fps, taille=None):
+    """Écrit des images BGR (même taille) en MP4. Renvoie (chemin, compatible_telephone). `images` : une liste, ou un
+    générateur si `taille` (hauteur, largeur) est donnée — une longue vidéo n'est alors jamais entière en mémoire."""
+    h, w = taille or images[0].shape[:2]
     exe = executable_ffmpeg()
     if exe:
         cmd = [exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
@@ -65,6 +66,19 @@ def encoder(images, chemin, fps):
     return chemin, False
 
 
+def marquer(img, ecart):
+    """Repère en haut de l'image : compte à rebours avant la détection, puis « Détection » pendant 1,5 s."""
+    if ecart >= 1.5:
+        return img
+    texte = f"AVANT LA DETECTION  -{-ecart:.1f} s" if ecart < 0 else "DETECTION"
+    e = max(0.4, img.shape[1] / 1100)
+    (lt, ht), _ = cv2.getTextSize(texte, cv2.FONT_HERSHEY_SIMPLEX, e, max(1, int(e * 2)))
+    x = (img.shape[1] - lt) // 2
+    cv2.rectangle(img, (x - 10, 6), (x + lt + 10, ht + 20), (40, 40, 40) if ecart < 0 else (40, 40, 200), -1)
+    cv2.putText(img, texte, (x, ht + 13), cv2.FONT_HERSHEY_SIMPLEX, e, (255, 255, 255), max(1, int(e * 2)), cv2.LINE_AA)
+    return img
+
+
 class EnregistreurClips:
     """Un par caméra. `ajouter` reçoit les images (n'importe quel fil), `declencher` lance une vidéo,
     `fini(info)` est appelé depuis un fil d'encodage quand le fichier est prêt."""
@@ -87,15 +101,21 @@ class EnregistreurClips:
             return  # on garde fps images par seconde, pas plus
         self._dernier_ajout = heure
         img = self._preparer(frame, ann)
+        taille = img.shape[:2]
+        # images gardées en JPEG : 10 à 20 fois moins de mémoire, donc des vidéos bien plus longues
+        ok, octets = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            return
+        img = octets
         avant = float(self.cfg.get("clips.avant"))
         with self._verrou:
-            self._tampon.append((heure, img))
+            self._tampon.append((heure, img, taille))
             while self._tampon and heure - self._tampon[0][0] > avant:
                 self._tampon.popleft()
             c = self._en_cours
             if c is not None:
-                c["images"].append((heure, img))
-                if heure >= c["fin"] or heure - c["debut"] >= float(self.cfg.get("clips.duree_max")):
+                c["images"].append((heure, img, taille))
+                if heure >= c["fin"]:
                     self._en_cours = None
                     threading.Thread(target=self._terminer, args=(c,), daemon=True, name="flux-clip").start()
 
@@ -125,7 +145,9 @@ class EnregistreurClips:
         with self._verrou:
             c = self._en_cours
             if c is not None:  # déjà en cours : on prolonge (dans la limite de la durée maximale)
-                c["fin"] = max(c["fin"], maintenant + apres)
+                if self.cfg.get("clips.prolonger"):
+                    c["fin"] = max(c["fin"], min(maintenant + apres,
+                                                 c["debut"] + float(self.cfg.get("clips.duree_max"))))
                 c["prioritaire"] = c["prioritaire"] or prioritaire
                 if prioritaire and not c["prioritaire_texte"]:
                     c["texte"], c["prioritaire_texte"] = texte, True
@@ -155,8 +177,16 @@ class EnregistreurClips:
             return
         duree = images[-1][0] - images[0][0]
         fps = max(1.0, (len(images) - 1) / duree) if duree > 0 else float(self.cfg.get("clips.fps"))
-        taille = images[-1][1].shape[:2]
-        cadres = [img for _, img in images if img.shape[:2] == taille]  # au cas où la résolution change
+        taille = images[-1][2]
+        images = [x for x in images if x[2] == taille]  # au cas où la résolution change
+        avant = max(0.0, c["debut"] - images[0][0])
+        reperes = bool(self.cfg.get("clips.reperes"))
+
+        def cadres():
+            for heure, octets, _ in images:
+                img = cv2.imdecode(octets, cv2.IMREAD_COLOR)
+                yield marquer(img, heure - c["debut"]) if reperes else img
+
         import unicodedata
         from .sources import slug
         nom_ascii = unicodedata.normalize("NFKD", slug(self.nom)).encode("ascii", "ignore").decode() or "camera"
@@ -165,8 +195,8 @@ class EnregistreurClips:
         chemin = os.path.join(dossier, datetime.fromtimestamp(c["debut"]).strftime("video_%Y%m%d_%H%M%S_")
                               + nom_ascii + ".mp4")
         try:
-            chemin, compatible = encoder(cadres, chemin, fps)
-            self.fini({"chemin": chemin, "duree": duree, "texte": c["texte"], "raison": c["raison"],
+            chemin, compatible = encoder(cadres(), chemin, fps, taille)
+            self.fini({"chemin": chemin, "duree": duree, "avant": avant, "texte": c["texte"], "raison": c["raison"],
                        "prioritaire": c["prioritaire"], "manuel": c["manuel"], "compatible": compatible,
                        "taille": os.path.getsize(chemin)})
         except Exception as e:  # noqa: BLE001

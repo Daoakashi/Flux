@@ -475,6 +475,8 @@ class PageReglages(QWidget):
                        + ("" if info.get("cuda") else " — sans carte NVIDIA détectée, préférez Rapide ou Équilibré. "
                           "Installez PyTorch avec CUDA pour utiliser votre carte graphique."))
                 v.addWidget(etiquette(txt))
+            from .entetes_reglages import entete_boost
+            v.addWidget(entete_boost(self))
             h = QHBoxLayout()
             b = Bouton("Ouvrir le dossier des modèles", "discret", "dossier")
             b.clicked.connect(lambda: (os.makedirs(DOSSIER_MODELES, exist_ok=True),

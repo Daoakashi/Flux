@@ -869,6 +869,8 @@ class PageFlux(QWidget):
                            "analyse en veille (rien ne bouge)" if d.veille else
                            f"analyse {d.pipeline.temps_analyse * 1000:.0f} ms ({d.fps_analyse:.0f}/s)")
                 moteur = {"openvino": " · OpenVINO", "onnx": " · ONNX"}.get(d.pipeline.moteur, "")
+                if d.pipeline.boost is not None:
+                    moteur = " · Boost"
                 self.sous_titre.setText(f"{statut} · {res}{fps:.0f} img/s · {analyse}{moteur}")
                 self.sous_titre.setToolTip(f"Délai d'affichage : {delai * 1000:.0f} ms")
             else:

@@ -347,7 +347,11 @@ class LectureContinue:
     def release(self):
         self.fin = True
         self._fil.join(timeout=3)
-        self.cap.release()
+        if self._fil.is_alive():  # lecture bloquée par le réseau : la fermer maintenant ferait planter OpenCV
+            threading.Thread(target=lambda: (self._fil.join(), self.cap.release()), daemon=True,
+                             name="flux-fermeture").start()
+        else:
+            self.cap.release()
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +385,7 @@ class Detecteur(threading.Thread):
         self.detection_coupee = False  # détection désactivée (globalement ou pour cette caméra)
         self._ref_mouvement = None
         self._t_analyse = 0.0
+        self._echecs_analyse = 0
         self.pipeline = Pipeline(nom, cfg, options, self._recevoir, base)
         from .clips import EnregistreurClips
         self.clips = EnregistreurClips(nom, cfg, self._clip_fini)
@@ -396,7 +401,8 @@ class Detecteur(threading.Thread):
             return
         nom = os.path.basename(info["chemin"])
         poids = f"{info['taille'] / 1e6:.1f} Mo" if info["taille"] >= 1e6 else f"{info['taille'] / 1e3:.0f} Ko"
-        texte = f"Vidéo enregistrée ({info['duree']:.0f} s, {poids}) : {nom}"
+        avant = f", dont {info['avant']:.0f} s avant la détection" if info.get("avant", 0) >= 0.5 else ""
+        texte = f"Vidéo enregistrée ({info['duree']:.0f} s{avant}, {poids}) : {nom}"
         if self.base is not None and self.cfg.get("base.actions"):
             try:
                 self.base.ajouter_action(self.nom, "video", f"{info['texte']} — {nom}")
@@ -599,6 +605,43 @@ class Detecteur(threading.Thread):
         change = float((cv2.absdiff(petite, ref) > 18).mean())
         return change > 0.004  # plus de 0,4 % de l'image a changé
 
+    def _attendre_camera(self, cap):
+        """Réessaie d'ouvrir une caméra réseau (5 s, puis jusqu'à 30 s d'intervalle). None = arrêt demandé."""
+        pause = 5
+        while not cap.isOpened():
+            self.charge = True
+            self.statut = "Caméra injoignable, nouvel essai…"
+            cap.release()
+            if self.stop_event.wait(pause):
+                return None
+            pause = min(30, pause + 5)
+            try:
+                cap = self._ouvrir()
+            except Exception:  # noqa: BLE001
+                pass
+        return cap
+
+    def _analyser_sans_risque(self, frame):
+        """Une erreur d'analyse (mémoire, pilote…) ne coupe plus la caméra : l'image continue, on réessaie, et le
+        modèle est rechargé après cinq échecs d'affilée."""
+        try:
+            nouvelle = self.pipeline.analyser(frame)
+            if self._echecs_analyse >= 5:
+                self._publier("Analyse rétablie", "ok")
+            self._echecs_analyse = 0
+            return nouvelle
+        except Exception as e:  # noqa: BLE001
+            self._echecs_analyse += 1
+            if self._echecs_analyse in (1, 5) or self._echecs_analyse % 500 == 0:
+                self._publier(f"Erreur d'analyse : {str(e)[:160]} (la caméra continue)", "erreur")
+            if self._echecs_analyse % 50 == 5:
+                try:
+                    self.pipeline.preparer()
+                except Exception:  # noqa: BLE001
+                    pass
+            self.stop_event.wait(min(2.0, 0.1 * self._echecs_analyse))
+            return dict(self.annotations_vides(frame), detection_coupee=False)
+
     def _boucle(self):
         self.statut = "Chargement du modèle…"
         self._publier("Chargement de l'analyse (la première fois, les modèles se téléchargent)…")
@@ -614,12 +657,16 @@ class Detecteur(threading.Thread):
             self.statut = "Lien impossible à lire"
             self._publier(f"{e}", "erreur")
             return
+        src = self.source.strip()
         if not cap.isOpened():
             self.statut = "Impossible d'ouvrir le flux"
             self._publier("Impossible d'ouvrir le flux : vérifiez l'adresse, le réseau et les identifiants.", "erreur")
-            return
+            if "://" not in src or est_lien_web(src):
+                return
+            cap = self._attendre_camera(cap)  # caméra réseau éteinte ou réseau pas prêt : nouvel essai régulier
+            if cap is None:
+                return
 
-        src = self.source.strip()
         est_fichier = not isinstance(cap, LectureContinue)  # fichier ou vidéo en ligne : rythme de la vidéo
         fps_source = cap.get(cv2.CAP_PROP_FPS) or 20
         if fps_source > 120:
@@ -674,7 +721,7 @@ class Detecteur(threading.Thread):
                 analyser = False
                 self.veille = True
             if analyser:
-                ann = self.pipeline.analyser(frame)
+                ann = self._analyser_sans_risque(frame)
                 self._vider_attente(frame, ann)
                 self._t_analyse = time.time()
                 self.veille = False

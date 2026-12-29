@@ -197,6 +197,13 @@ SCHEMA = [
       "Le modèle est converti une seule fois (environ une minute) puis gardé dans « modeles ».",
       [("auto", "Automatique (le plus rapide)"), ("pytorch", "PyTorch"), ("openvino", "OpenVINO"),
        ("onnx", "ONNX Runtime")]),
+    R("detection.boost", "detection", "Boost matériel", "bool", False,
+      "Fait travailler toutes les puces utiles du PC : processeur Intel ou AMD, puce graphique Intel, carte Arc, NPU "
+      "Intel, Radeon. Flux mesure le PC une seule fois (moins d'une minute), garde le plus rapide et utilise un modèle "
+      "allégé (INT8) quand il existe. Sans effet avec une carte NVIDIA, déjà utilisée à fond."),
+    R("detection.suivi_renforce", "detection", "Suivi renforcé", "bool", False,
+      "Une personne déjà suivie reste détectée même quand elle devient floue, sombre ou à moitié cachée : le cadre ne "
+      "clignote plus. N'ajoute jamais de nouvelle personne à lui seul."),
     R("detection.mouvement", "detection", "Analyser seulement quand ça bouge", "choix", "auto",
       "Quand l'image est vide et immobile, l'analyse se met en veille (vérification toutes les 2 s) et reprend dès "
       "qu'un mouvement apparaît. Libère le processeur pour les autres caméras. Automatique : actif sans carte NVIDIA.",
@@ -454,10 +461,18 @@ SCHEMA = [
       "La liste noire déclenche toujours une vidéo.",
       [("alertes", "Chaque alerte"), ("passages", "Chaque passage (toute personne qui apparaît)"),
        ("liste_noire", "La liste noire uniquement")]),
-    R("clips.avant", "clips", "Secondes avant l'alerte", "float", 3, "", None, 0, 10, 1, " s"),
-    R("clips.apres", "clips", "Secondes après l'alerte", "float", 7,
-      "Prolongé automatiquement si de nouvelles alertes arrivent pendant l'enregistrement.", None, 2, 60, 1, " s"),
-    R("clips.duree_max", "clips", "Durée maximale d'une vidéo", "float", 30, "", None, 5, 120, 5, " s"),
+    R("clips.avant", "clips", "Secondes avant la détection", "float", 3,
+      "La vidéo commence avant la détection : Flux garde toujours ces dernières secondes en mémoire.",
+      None, 0, 60, 1, " s"),
+    R("clips.apres", "clips", "Secondes après la détection", "float", 7, "", None, 2, 300, 1, " s"),
+    R("clips.prolonger", "clips", "Prolonger tant que ça continue", "bool", True,
+      "De nouvelles alertes pendant l'enregistrement allongent la vidéo. Désactivé : la vidéo dure toujours exactement "
+      "les secondes avant + après."),
+    R("clips.duree_max", "clips", "Durée maximale d'une vidéo", "float", 30,
+      "Limite des vidéos prolongées. La durée avant + après que vous choisissez est toujours respectée.",
+      None, 5, 600, 5, " s"),
+    R("clips.reperes", "clips", "Marquer l'instant de la détection", "bool", False,
+      "Écrit en haut de la vidéo « Avant la détection » avec le compte à rebours, puis « Détection »."),
     R("clips.delai", "clips", "Délai entre deux vidéos", "float", 1.0,
       "Par caméra, pour ne pas remplir le disque. La liste noire passe toujours.", None, 0, 60, 0.5, " min"),
     R("clips.envoyer", "clips", "Envoyer les vidéos", "bool", True,

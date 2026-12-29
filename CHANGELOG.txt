@@ -1,3 +1,22 @@
+Beta Version 0.17.0 beta (bêta fermée)
+Les nouvelles fonctions sont désactivées par défaut : sans rien toucher, la détection se comporte comme avant.
++ Vidéos des passages : durée au choix (Réglages › Vidéos des passages)
+  - Secondes avant la détection : 0 à 60 (avant : 10 au plus). Secondes après : 2 à 300 (avant : 60 au plus).
+  - « Prolonger tant que ça continue » se désactive : la vidéo dure alors exactement avant + après.
+  - « Marquer l'instant de la détection » : compte à rebours écrit sur la vidéo, puis « Détection ».
+  - Le journal indique combien de secondes précèdent la détection.
+  - Images gardées en JPEG : bien moins de mémoire (environ 80 Mo par caméra pour 60 s d'avance).
++ Boost matériel (Réglages › Détection) : processeurs Intel et AMD, puces graphiques Intel, cartes Arc, NPU Intel,
+  Radeon (module à ajouter sous Windows)
+  - « Tester ce PC » mesure chaque puce ; le boost garde les plus rapides et répartit les caméras entre elles.
+  - Modèles INT8 livrés pour les niveaux Rapide et Équilibré : 2 à 3 fois plus rapides sur un processeur ordinaire.
+  - Une puce en panne est écartée, l'analyse continue sur une autre.
++ Suivi renforcé (Réglages › Détection) : une personne déjà suivie reste détectée quand l'image est floue ou sombre.
+* Stabilité
+  - Une erreur d'analyse n'arrête plus la caméra : l'image continue et l'analyse se rétablit seule.
+  - Une caméra réseau éteinte au démarrage de Flux est réessayée au lieu d'être abandonnée.
+  - Fermeture d'un flux bloqué par le réseau : ne peut plus faire planter Flux.
+
 Beta Version 0.16.3 beta (bêta fermée)
 + Exporter une photo ou une vidéo (police, preuve, droit d'accès), comme sur les enregistreurs du marché, mais encadré
   - Droit « Exporter » à part : le propriétaire l'a toujours, un administrateur seulement si on le lui donne, un

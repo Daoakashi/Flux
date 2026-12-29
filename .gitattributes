@@ -2,5 +2,6 @@
 *.bat text eol=crlf
 *.sh text eol=lf
 *.py text eol=lf
+flux/modeles_int8/* binary
 .github export-ignore
 .gitattributes export-ignore

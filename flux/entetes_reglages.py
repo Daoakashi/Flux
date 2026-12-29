@@ -415,6 +415,22 @@ def entete_clips(page):
                           (cfg.get("mail.actif") and cfg.get("clips.mail")) else
                           "Aucun canal ne reçoit les vidéos : activez Telegram, ntfy ou Discord (Notifications) ou les "
                           "mails. Elles restent enregistrées sur le PC."))
+    resume = etiquette("")
+
+    def actualiser(cle="clips.", _v=None):
+        if not str(cle).startswith("clips."):
+            return
+        avant, apres = float(cfg.get("clips.avant")), float(cfg.get("clips.apres"))
+        # mesuré : environ 0,5 octet par point en JPEG 92, image 16:9
+        mo = avant * int(cfg.get("clips.fps")) * int(cfg.get("clips.largeur")) ** 2 * 9 / 16 * 0.5 / 1e6
+        resume.setText(f"Chaque vidéo : {avant:g} s avant la détection + {apres:g} s après = {avant + apres:g} s"
+                       + (f", jusqu'à {max(avant + apres, avant + float(cfg.get('clips.duree_max'))):g} s si ça continue"
+                          if cfg.get("clips.prolonger") else " (durée fixe)")
+                       + f". Mémoire utilisée : environ {max(1, round(mo))} Mo par caméra.")
+
+    actualiser()
+    v.addWidget(resume)
+    page.ecouteurs_entete = [*getattr(page, "ecouteurs_entete", []), actualiser]
     h = Rangee()
     b = Bouton("Ouvrir le dossier des vidéos", "discret", "dossier")
 
@@ -430,6 +446,112 @@ def entete_clips(page):
     v.addWidget(etiquette("Bouton caméra (à côté de la capture) : enregistre une vidéo à la main. Double-clic sur une "
                           "action « Vidéo » du journal pour la regarder."))
     return w
+
+
+# ---------------------------------------------------------------------------
+# Boost matériel : test du PC
+# ---------------------------------------------------------------------------
+def entete_boost(page):
+    """Carte « Tester ce PC » : mesure chaque puce avec le niveau choisi, sans rien changer aux réglages."""
+    from PySide6.QtWidgets import QFrame
+    from . import boost
+    from .taches import Tache
+    cfg = page.cfg
+    cadre = QFrame()
+    cadre.setObjectName("carte")
+    v = QVBoxLayout(cadre)
+    v.setContentsMargins(14, 12, 14, 12)
+    v.setSpacing(8)
+    titre = QLabel("Puissance de ce PC")
+    titre.setObjectName("titre_section")
+    v.addWidget(titre)
+    texte = etiquette("Mesure la vitesse réelle de chaque puce (processeur, puce graphique, NPU) avec le niveau de scan "
+                      "choisi. Moins d'une minute, de préférence caméras arrêtées.")
+    v.addWidget(texte)
+    ligne = Rangee()
+    test = Bouton("Tester ce PC", "primaire")
+    ligne.addWidget(test)
+    active = Bouton("Activer le boost", "discret")
+    active.hide()
+    ligne.addWidget(active)
+    amd = Bouton("Ajouter l'accélération Radeon", "discret")
+    amd.hide()
+    ligne.addWidget(amd)
+    ligne.addStretch(1)
+    v.addLayout(ligne)
+
+    def mesurer():
+        from .config import niveau_effectif
+        from .vision import assurer_modele, info_appareil
+        fichier, taille, _, libelle = niveau_effectif(cfg.get("detection.niveau"), cfg)
+        info = info_appareil()
+        return libelle, info, boost.tester(assurer_modele(fichier), taille, forcer=True)
+
+    def fini(r):
+        libelle, info, lignes = r
+        try:
+            test.setEnabled(True)
+            test.setText("Tester à nouveau")
+            retenues = [(x["puce"]["id"], x["precision"]) for x in boost.retenir(lignes)]
+            t = [f"Niveau {libelle} :"]
+            for x in lignes:
+                nom = boost.court(x["puce"]["nom"])
+                if x.get("erreur"):
+                    t.append(f"  {nom} : non utilisable ({x['erreur'][:90]})")
+                else:
+                    t.append(f"  {nom} · {x['precision']} : {x['ms']:g} ms par image, {x['ips']:g} images/s"
+                             + (" — retenu" if (x["puce"]["id"], x["precision"]) in retenues else ""))
+            if info.get("cuda"):
+                t.append(f"Carte NVIDIA ({info['nom']}) : déjà utilisée par Flux, le boost n'apporte rien de plus.")
+            elif retenues:
+                n = boost.cameras_estimees(lignes)
+                t.append(f"Avec le boost, ce PC tient environ {n} caméra(s) à 6 analyses par seconde (décodage des "
+                         "caméras non compté)." if n else "Ce PC est juste pour ce niveau, même avec le boost : "
+                         "choisissez Rapide.")
+                active.setVisible(not cfg.get("detection.boost"))
+            texte.setText("\n".join(t))
+        except RuntimeError:  # page fermée entre-temps
+            pass
+
+    def rate(message):
+        try:
+            test.setEnabled(True)
+            texte.setText(f"Test impossible : {message}")
+        except RuntimeError:
+            pass
+
+    def lancer():
+        test.setEnabled(False)
+        texte.setText("Mesure en cours…")
+        t = Tache(mesurer)
+        t.fini.connect(fini)
+        t.echec.connect(rate)
+        t.lancer()
+
+    def activer():
+        cfg.set("detection.boost", True)
+        active.hide()
+
+    def installer_amd():
+        import subprocess
+        amd.setEnabled(False)
+        texte.setText("Téléchargement de l'accélération Radeon (environ 25 Mo)…")
+
+        def travail():
+            r = subprocess.run(boost.commande_installation_amd(), capture_output=True, text=True, timeout=600,
+                               **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+            if r.returncode:
+                raise RuntimeError((r.stderr or r.stdout).strip()[-200:])
+        t = Tache(travail)
+        t.fini.connect(lambda _: texte.setText("Accélération Radeon installée : redémarrez Flux, puis « Tester ce PC »."))
+        t.echec.connect(rate)
+        t.lancer()
+
+    test.clicked.connect(lambda: lancer())
+    active.clicked.connect(lambda: activer())
+    amd.clicked.connect(lambda: installer_amd())
+    amd.setVisible(boost.radeon_presente() and not os.path.isdir(os.path.join(boost.DOSSIER_AMD, "onnxruntime")))
+    return cadre
 
 
 # ---------------------------------------------------------------------------

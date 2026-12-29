@@ -935,7 +935,7 @@ class FenetrePrincipale(QMainWindow):
                 QTimer.singleShot(0, self.appliquer_apparence)
         if cle.startswith("detection.") or cle == "systeme.tcp_rtsp":
             self.page_cameras_niveaux()
-        if cle in ("detection.moteur", "detection.appareil"):  # nouveau moteur : relancer les caméras en marche
+        if cle in ("detection.moteur", "detection.appareil", "detection.boost"):  # nouveau moteur : relancer les caméras en marche
             actives = [p for p in self.page_cameras.pages if p.en_cours()]
             for p in actives:
                 p.demarrer()
@@ -1169,6 +1169,8 @@ class FenetrePrincipale(QMainWindow):
             moteur = NOMS_MOTEURS.get(moteur_effectif(self.cfg, app), "PyTorch")
             nom = "Puce graphique Intel" if (app == "cpu" and moteur == "OpenVINO"
                                              and self.cfg.get("detection.appareil") == "intel_gpu") else i["nom"]
+            if self.cfg.get("detection.boost") and not i.get("cuda"):
+                moteur += " · Boost"
             self.st_appareil.setText(f"Calcul : {nom} · {moteur}" + ("" if i.get("cuda") or i.get("mps") else
                                                                     " (pas de carte NVIDIA)"))
         _, _, _, lib = niveau_effectif(self.cfg.get("detection.niveau"), self.cfg)
@@ -1402,6 +1404,8 @@ class FenetrePrincipale(QMainWindow):
 
 def main():
     cfg = Config()
+    from .boost import activer_extension_amd
+    activer_extension_amd()  # accélération Radeon, si elle a été installée (Réglages › Détection)
     echelle = str(cfg.get("apparence.echelle") or "auto")
     if echelle != "auto" and not os.environ.get("QT_SCALE_FACTOR"):
         # Taille de l'interface choisie dans Réglages › Apparence : multiplie l'agrandissement du système

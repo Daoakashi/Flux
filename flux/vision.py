@@ -772,6 +772,8 @@ class Pipeline:
         self.erreur_modele = None
         self.amelioration_fine = False
         self.moteur = "pytorch"
+        self.boost = None  # moteur « Boost matériel » (flux/boost.py), None = moteur habituel
+        self._faibles = []
         self._zs = []
         self._fl = []
         from .ivs import SuiviFleches
@@ -806,6 +808,7 @@ class Pipeline:
         if not modele_valide(chemin_modele(fichier)) and MODELE_OFFICIEL.match(os.path.basename(fichier)):
             self.emettre(f"Téléchargement du modèle {os.path.basename(fichier)}… (une seule fois)", "info")
         paliers = set()
+        self.boost = None
 
         def progression(f):
             palier = int(f * 4)  # 25 %, 50 %, 75 %
@@ -824,6 +827,15 @@ class Pipeline:
             self.erreur_modele = texte
             self.emettre(f"Impossible de charger le modèle {fichier} : {texte}", "erreur")
             return False
+        if self.cfg.get("detection.boost") and self.appareil == "cpu":
+            try:
+                from . import boost
+                self.boost = boost.obtenir(assurer_modele(fichier), self.taille, self.emettre)
+                self.emettre(f"Niveau {self.libelle_niveau} prêt ({time.time() - t0:.0f} s) · boost matériel : "
+                             f"{self.boost.resume()}", "info")
+                return True
+            except Exception as e:  # noqa: BLE001  — le moteur habituel est déjà chargé
+                self.emettre(f"Boost matériel indisponible pour ce modèle ({str(e)[:140]}) : moteur habituel.", "info")
         calcul = "carte graphique" if self.appareil.startswith("cuda") else (
             "puce graphique Intel" if self._appareil_inference() == "intel:gpu" else "processeur")
         self.emettre(f"Niveau {self.libelle_niveau} prêt ({time.time() - t0:.0f} s) · calcul sur {calcul} "
@@ -865,9 +877,22 @@ class Pipeline:
             return "intel:gpu"
         return self.appareil
 
-    def _predire(self, images, classes):
+    def _confiance_modele(self):
+        """Suivi renforcé : le modèle rend aussi les détections faibles, gardées seulement sur une piste existante."""
+        conf = float(self.cfg.get("detection.confiance"))
+        return min(conf, max(0.12, conf * 0.4)) if self.cfg.get("detection.suivi_renforce") else conf
+
+    def _predire(self, images, classes, conf=None):
+        conf = self.cfg.get("detection.confiance") if conf is None else conf
+        if self.boost is not None:
+            try:
+                return self.boost.predire(images, conf, self.cfg.get("detection.iou"), classes)
+            except Exception as e:  # noqa: BLE001  — toutes les puces en panne : moteur habituel
+                self.boost = None
+                self.emettre(f"Boost matériel arrêté ({str(e)[:120]}) : l'analyse continue avec le moteur habituel.",
+                             "erreur")
         demi = self.moteur == "pytorch" and self.appareil.startswith("cuda") and self.cfg.get("detection.demi_precision")
-        options = dict(conf=self.cfg.get("detection.confiance"), iou=self.cfg.get("detection.iou"), classes=classes,
+        options = dict(conf=conf, iou=self.cfg.get("detection.iou"), classes=classes,
                        imgsz=self.taille, device=self._appareil_inference(), verbose=False, **options_precision(demi))
         with self.verrou:
             if self.moteur == "pytorch":
@@ -887,7 +912,8 @@ class Pipeline:
         if self.tuiles and W >= 400 and H >= 300:
             tw, th = int(W * 0.6), int(H * 0.6)
             regions += [(x, y, x + tw, y + th) for y in (0, H - th) for x in (0, W - tw)]
-        resultats = self._predire([img[y1:y2, x1:x2] for (x1, y1, x2, y2) in regions], classes)
+        resultats = self._predire([img[y1:y2, x1:x2] for (x1, y1, x2, y2) in regions], classes,
+                                  self._confiance_modele())
         boites, scores, cls = [], [], []
         for (x1, y1, _, _), r in zip(regions, resultats):
             x1, y1 = x1 + ox, y1 + oy
@@ -919,6 +945,21 @@ class Pipeline:
                     break
             if not ecartee:
                 gardees.append(p)
+        return gardees
+
+    def _rattraper(self, personnes, faibles, t):
+        """Détections faibles qui prolongent une piste confirmée que rien d'autre n'explique dans cette image."""
+        gardees = []
+        for p in self.traqueur.pistes:
+            if not p.confirmee or p.animal:
+                continue
+            prevue = self.traqueur._prevue(p, t)
+            if any(iou(q, prevue) >= 0.3 or iou(q, p.box) >= 0.3 for q in personnes):
+                continue
+            s, f = max(((max(iou(q, prevue), iou(q, p.box)), q) for q in faibles if q not in gardees),
+                       default=(0.0, None))
+            if s >= 0.45:
+                gardees.append(f)
         return gardees
 
     def _verifier_animal(self, frame, box):
@@ -977,7 +1018,8 @@ class Pipeline:
         else:
             boites, scores, cls = self._detecter(amelioree if amelioree is not None else frame, classes)
 
-        personnes, vehicules = [], []
+        personnes, vehicules, faibles = [], [], []
+        conf_min = float(self.cfg.get("detection.confiance"))
         seuil_iou = self.cfg.get("detection.iou")
         for groupe in (0, *CLASSES_VEHICULES):
             idx = [i for i, k in enumerate(cls) if k == groupe]
@@ -986,10 +1028,15 @@ class Pipeline:
                 x1, y1, x2, y2 = (int(v) for v in boites[i])
                 if not self._dans_zone((x1, y1, x2, y2), w, h):
                     continue
-                if groupe == 0:
+                if scores[i] < conf_min:  # suivi renforcé : seulement pour une personne déjà suivie
+                    if groupe == 0:
+                        faibles.append((x1, y1, x2, y2, float(scores[i])))
+                elif groupe == 0:
                     personnes.append((x1, y1, x2, y2, float(scores[i])))
                 elif veut_plaques:
                     vehicules.append((x1, y1, x2, y2, float(scores[i]), groupe))
+        if faibles:
+            personnes += self._rattraper(personnes, faibles, t)
         if sans_animaux:
             personnes = self._ecarter_animaux(personnes, boites, scores, cls)
         taille_min = float(self.cfg.get("detection.taille_min_personne") or 0) / 100.0
