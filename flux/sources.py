@@ -271,7 +271,11 @@ def ouvrir_capture(src, cfg):
         else:
             os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
         try:
-            cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+            if cfg.get("systeme.decodage") == "auto":
+                from . import decodage
+                cap, _ = decodage.ouvrir(src, lambda p: cv2.VideoCapture(src, cv2.CAP_FFMPEG, p), opts, schema)
+            else:
+                cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
         finally:
             if ancien is None:
                 os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
@@ -346,6 +350,10 @@ class LectureContinue:
 
     def release(self):
         self.fin = True
+        if not isinstance(self.cap, cv2.VideoCapture):  # décodage par ffmpeg : l'arrêter débloque la lecture
+            self.cap.release()
+            self._fil.join(timeout=3)
+            return
         self._fil.join(timeout=3)
         if self._fil.is_alive():  # lecture bloquée par le réseau : la fermer maintenant ferait planter OpenCV
             threading.Thread(target=lambda: (self._fil.join(), self.cap.release()), daemon=True,
@@ -385,6 +393,7 @@ class Detecteur(threading.Thread):
         self.detection_coupee = False  # détection désactivée (globalement ou pour cette caméra)
         self._ref_mouvement = None
         self._t_analyse = 0.0
+        self._t_debut_analyse = 0.0
         self._echecs_analyse = 0
         self.pipeline = Pipeline(nom, cfg, options, self._recevoir, base)
         from .clips import EnregistreurClips
@@ -717,10 +726,14 @@ class Detecteur(threading.Thread):
                     self.detection_coupee = False
                     ann = None  # reprise : nouvelle analyse tout de suite
                 analyser = n % max(1, int(self.cfg.get("detection.une_image_sur"))) == 0 or n == 1 or ann is None
-            if analyser and not self._analyse_utile(frame, ann):
+            cadence = int(self.cfg.get("detection.analyses_max") or 0)
+            if analyser and cadence and ann is not None and time.time() - self._t_debut_analyse < 0.97 / cadence:
+                analyser = False
+            elif analyser and not self._analyse_utile(frame, ann):
                 analyser = False
                 self.veille = True
             if analyser:
+                self._t_debut_analyse = time.time()
                 ann = self._analyser_sans_risque(frame)
                 self._vider_attente(frame, ann)
                 self._t_analyse = time.time()

@@ -11,6 +11,10 @@ Les nouvelles fonctions sont désactivées par défaut : sans rien toucher, la d
   - « Tester ce PC » mesure chaque puce ; le boost garde les plus rapides et répartit les caméras entre elles.
   - Modèles INT8 livrés pour les niveaux Rapide et Équilibré : 2 à 3 fois plus rapides sur un processeur ordinaire.
   - Une puce en panne est écartée, l'analyse continue sur une autre.
++ Décodage des caméras par la puce graphique (Réglages › Système) : Intel, AMD ou NVIDIA, Windows et Linux ; retour
+  automatique au processeur si la puce ne sait pas le faire.
++ « Analyses par seconde au maximum » (Réglages › Détection) : à 8 par seconde, une caméra demande presque deux fois moins
+  de calcul. « Activer le boost » règle ces deux options en même temps.
 + Suivi renforcé (Réglages › Détection) : une personne déjà suivie reste détectée quand l'image est floue ou sombre.
 * Stabilité
   - Une erreur d'analyse n'arrête plus la caméra : l'image continue et l'analyse se rétablit seule.

@@ -201,6 +201,9 @@ SCHEMA = [
       "Fait travailler toutes les puces utiles du PC : processeur Intel ou AMD, puce graphique Intel, carte Arc, NPU "
       "Intel, Radeon. Flux mesure le PC une seule fois (moins d'une minute), garde le plus rapide et utilise un modèle "
       "allégé (INT8) quand il existe. Sans effet avec une carte NVIDIA, déjà utilisée à fond."),
+    R("detection.analyses_max", "detection", "Analyses par seconde au maximum", "int", 0,
+      "Par caméra. 0 = sans limite : Flux analyse aussi vite que possible, même quand c'est inutile. 8 suffit pour suivre "
+      "des personnes qui marchent et laisse de la puissance aux autres caméras.", None, 0, 25, 1),
     R("detection.suivi_renforce", "detection", "Suivi renforcé", "bool", False,
       "Une personne déjà suivie reste détectée même quand elle devient floue, sombre ou à moitié cachée : le cadre ne "
       "clignote plus. N'ajoute jamais de nouvelle personne à lui seul."),
@@ -562,6 +565,10 @@ SCHEMA = [
     R("systeme.faible_latence", "systeme", "Faible latence (RTSP, RTMP, UDP)", "bool", True,
       "Supprime la mémoire tampon réseau de FFmpeg : image plus proche du direct. Désactivez si un flux saccade "
       "ou se coupe sur un réseau instable (Wi-Fi faible)."),
+    R("systeme.decodage", "systeme", "Décodage des caméras", "choix", "processeur",
+      "Puce graphique : la carte ou la puce Intel, AMD ou NVIDIA décode les caméras réseau et soulage le processeur. "
+      "Si elle ne sait pas le faire, Flux revient seul au processeur. S'applique au prochain démarrage de la caméra.",
+      [("processeur", "Processeur (comme avant)"), ("auto", "Puce graphique si possible")]),
     R("systeme.webcam", "systeme", "Pilote des webcams (Windows uniquement)", "choix", "auto",
       "Automatique : pilote par défaut de Windows, DirectShow en repli. Si l'image est brouillée (couleurs "
       "violettes, bandes), essayez l'autre pilote.",

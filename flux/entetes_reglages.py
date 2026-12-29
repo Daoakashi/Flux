@@ -508,6 +508,8 @@ def entete_boost(page):
                 t.append(f"Avec le boost, ce PC tient environ {n} caméra(s) à 6 analyses par seconde (décodage des "
                          "caméras non compté)." if n else "Ce PC est juste pour ce niveau, même avec le boost : "
                          "choisissez Rapide.")
+                t.append("« Activer le boost » règle aussi le décodage par la puce graphique et 8 analyses par seconde au "
+                         "maximum par caméra.")
                 active.setVisible(not cfg.get("detection.boost"))
             texte.setText("\n".join(t))
         except RuntimeError:  # page fermée entre-temps
@@ -529,7 +531,11 @@ def entete_boost(page):
         t.lancer()
 
     def activer():
-        cfg.set("detection.boost", True)
+        if cfg.get("systeme.decodage") == "processeur":
+            cfg.set("systeme.decodage", "auto")
+        if not cfg.get("detection.analyses_max"):
+            cfg.set("detection.analyses_max", 8)
+        cfg.set("detection.boost", True)  # en dernier : relance les caméras avec les trois réglages
         active.hide()
 
     def installer_amd():

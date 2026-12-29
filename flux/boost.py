@@ -466,6 +466,7 @@ def obtenir(chemin_pt, taille, emettre=None):
                     emettre(f"{court(x['puce']['nom'])} écartée du boost : {str(e)[:120]}", "erreur")
         if not voies:
             raise RuntimeError("aucune puce ne sait lancer ce modèle avec le boost")
+        cv2.setNumThreads(1)  # un fil par caméra : un tiers de calcul en moins pour les images et les vidéos
         _MOTEURS[cle] = MoteurBoost(voies, emettre)
         return _MOTEURS[cle]
 
