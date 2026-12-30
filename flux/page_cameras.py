@@ -1,6 +1,7 @@
 """Page Caméras : un onglet par flux, ajout de caméras (webcam, RTSP, fichier, lien web, ONVIF)."""
 
 import os
+import time
 from datetime import datetime
 from urllib.parse import unquote, urlparse
 
@@ -94,7 +95,7 @@ class PageFlux(QWidget):
         self.o = {"niveau": p.get("niveau", "global"), "detection": bool(p.get("detection", True)),
                   "visages": bool(p.get("visages", False)),
                   "expressions": bool(p.get("expressions", False)) and not BETA_SANS_BIOMETRIE, "plaques": bool(p.get("plaques", False)),
-                  "lire_plaques": bool(p.get("lire_plaques", False)), "enregistrer": False, "zones": zones,
+                  "lire_plaques": bool(p.get("lire_plaques", False)), "enregistrer": bool(p.get("enregistrer", False)), "zones": zones,
                   "fleches": fleches_options(p)}
         self._construire(source)
         if self.onvif:
@@ -301,6 +302,7 @@ class PageFlux(QWidget):
         self.p_expr.regler(self.o["expressions"])
         self.p_plaques.regler(self.o["plaques"])
         self.i_lire.regler(self.o["lire_plaques"])
+        self.i_enreg.regler(self.o["enregistrer"])
         self.rep_lire.ouvrir(self.o["plaques"], instantane=True)
         for w in (self.p_detection, self.p_visages, self.p_expr, self.p_plaques, self.i_lire, self.i_enreg):
             w.toggled.connect(self._sync)
@@ -383,6 +385,7 @@ class PageFlux(QWidget):
         self._sync()
         self.video.effacer()
         self._img_ref = None
+        self.voulue = True  # « doit tourner » : reste vrai si la caméra s'arrête toute seule
         self.detecteur = Detecteur(self.nom, source, self.o, self.cfg, self.base, self.fen.evenements)
         self.detecteur.start()
         self.b_marche.setText("Arrêter")
@@ -391,6 +394,7 @@ class PageFlux(QWidget):
         self.page.sauver()
 
     def arreter(self, sauver=True):
+        self.voulue = False
         if self.detecteur is not None:
             self.detecteur.arreter()
             self.detecteur = None
@@ -404,6 +408,36 @@ class PageFlux(QWidget):
 
     def en_cours(self):
         return self.detecteur is not None and self.detecteur.is_alive()
+
+    def recoit_image(self):
+        return self.detecteur is not None and self.detecteur.recoit_image()
+
+    def voulue_sans_image(self):
+        """Devrait tourner mais ne donne aucune image depuis plus de 15 s."""
+        d = self.detecteur
+        if not getattr(self, "voulue", False) or self.recoit_image() or not (self.en_cours() or self._relancable()):
+            self._t_noir = None
+            return False
+        if getattr(self, "_t_noir", None) is None:
+            self._t_noir = time.monotonic()
+        return time.monotonic() - self._t_noir > 15 and d is not None
+
+    def _relancable(self):
+        """Caméra (webcam ou réseau) arrêtée toute seule, par opposition à un fichier ou une vidéo terminée."""
+        from .sources import est_lien_web
+        src = self.champ_source.text().strip()
+        return getattr(self, "voulue", False) and (src.isdigit() or ("://" in src and not est_lien_web(src)))
+
+    def surveiller(self):
+        """Relance une caméra qui s'est arrêtée toute seule (modèle pas encore téléchargé, webcam rebranchée…)."""
+        if self.en_cours() or not self._relancable():
+            self._t_mort = None
+            return
+        if getattr(self, "_t_mort", None) is None:
+            self._t_mort = time.monotonic()
+        elif time.monotonic() - self._t_mort >= 30:
+            self._t_mort = None
+            self.demarrer()
 
     def _niveau_change(self):
         self.o["niveau"] = self.combo_niveau.currentData()
@@ -760,7 +794,7 @@ class PageFlux(QWidget):
         return {"nom": self.nom, "source": self.champ_source.text().strip(), "niveau": self.o["niveau"],
                 "detection": self.o["detection"], "visages": self.p_visages.isChecked(), "expressions": self.o["expressions"],
                 "plaques": self.o["plaques"], "lire_plaques": self.i_lire.isChecked(),
-                "zones": [dict(z) for z in self.o["zones"]], "actif": self.en_cours(),
+                "zones": [dict(z) for z in self.o["zones"]], "actif": self.en_cours() or self._relancable(), "enregistrer": self.o["enregistrer"],
                 "fleches": [dict(f) for f in self.o["fleches"]],
                 "onvif": self.onvif}
 
@@ -1392,6 +1426,8 @@ class PageCameras(QWidget):
 
     def mise_a_jour(self, page_visible):
         courante = self.pile.currentWidget()
+        for p in self.pages:
+            p.surveiller()
         etats = [p.mise_a_jour(page_visible and p is courante) for p in self.pages]
         for g in self.groupes:
             g.mise_a_jour(page_visible and g is courante)

@@ -133,9 +133,13 @@ class FenetreMur(QWidget):
     """Le groupe en plein écran (Échap pour quitter, double-clic sur une vignette pour l'agrandir)."""
 
     fermee = Signal()
+    est_mur = True  # reconnu par le verrouillage de l'écran
 
     def __init__(self, page_cameras, titre):
         super().__init__(None, Qt.WindowType.Window)
+        from .widgets import Toasts
+        self.verrou = getattr(page_cameras.fen, "verrou", None)
+        self.toasts = Toasts(self)  # les alertes s'affichent aussi sur le mur
         self.setWindowTitle(f"Flux · {titre}")
         self.setStyleSheet(f"FenetreMur {{ background: {C['fond']}; }}")
         v = QVBoxLayout(self)
@@ -148,6 +152,10 @@ class FenetreMur(QWidget):
     def closeEvent(self, e):
         self.fermee.emit()
         e.accept()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.toasts.replacer()
 
 
 class PageGroupe(QWidget):

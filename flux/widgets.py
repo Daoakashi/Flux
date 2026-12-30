@@ -570,7 +570,11 @@ class Toasts:
                 t.anims.append(a)
 
     def retirer(self, t):
+        from shiboken6 import isValid
         if t not in self.liste:
+            return
+        if not isValid(t) or not isValid(t.eff):  # fenêtre fermée entre-temps (mur vidéo)
+            self.liste.remove(t)
             return
         self.liste.remove(t)
         a = QPropertyAnimation(t.eff, b"opacity", t)

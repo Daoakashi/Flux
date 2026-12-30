@@ -53,6 +53,8 @@ TYPES = [
     ("contrainte", "Code de contrainte : alarme silencieuse (plugin)", "HA", "121", True, False, False),
     ("armement", "Armement et désarmement des secteurs (plugin)", "CL", "401", True, False, False),
     ("contact", "Contact ou entrée déclenché (plugin)", "BA", "130", False, False, False),
+    # Défaut (UT / 380), puis son retour (UJ / 380) : à cocher dans chaque centrale, après accord avec elle
+    ("camera_perdue", "Caméra perdue ou débranchée (et son retour)", "UT", "380", True, False, False),
 ]
 LIBELLES = {t[0]: t[1] for t in TYPES}
 CODE_TEST_MANUEL = ("RX", "601")
@@ -65,6 +67,14 @@ METHODES_FICHIERS = [("aucune", "Ne pas envoyer de fichier"), ("ftps", "FTPS (FT
 
 class ErreurTransmission(Exception):
     pass
+
+
+class RefusCentrale(ErreurTransmission):
+    """La centrale a compris qu'un message arrivait mais le refuse (DUH) : le renvoyer sans fin bloquerait les autres."""
+
+
+REFUS_MAX = 3                 # essais d'une alarme refusée, à 5 min d'intervalle, avant de l'abandonner
+FICHIER_ABANDON = 48 * 3600   # une image ou une vidéo qui ne part pas est abandonnée après 2 jours
 
 
 # ---------------------------------------------------------------------------------------------
@@ -247,7 +257,7 @@ def deposer_fichier(f, nom, contenu, valeurs, delai=30, empreinte_sftp=None):
         finally:
             try:
                 ftp.quit()
-            except (OSError, EOFError, ftplib.Error):
+            except (OSError, EOFError, AttributeError, ftplib.Error):  # AttributeError : jamais connecté
                 ftp.close()
         return None
     if methode == "sftp":
@@ -329,6 +339,10 @@ class Centrale:
         self.reveil = threading.Event()
         self.arret = threading.Event()
         self.fil = threading.Thread(target=self._boucle, name=f"telesurveillance-{c['id']}", daemon=True)
+        # Images et vidéos : fil séparé, pour qu'un serveur de fichiers en panne ne retarde jamais une alarme
+        self.reveil_fichiers = threading.Event()
+        self.fil_fichiers = threading.Thread(target=self._boucle_fichiers, name=f"telesurveillance-fichiers-{c['id']}",
+                                             daemon=True)
 
     @property
     def id(self):
@@ -336,10 +350,12 @@ class Centrale:
 
     def demarrer(self):
         self.fil.start()
+        self.fil_fichiers.start()
 
     def arreter(self):
         self.arret.set()
         self.reveil.set()
+        self.reveil_fichiers.set()
 
     # --- réseau --------------------------------------------------------------------------------
     def _echanger(self, hote, port, donnees):
@@ -398,7 +414,7 @@ class Centrale:
                     self.decalage = (ts - datetime.now(timezone.utc)).total_seconds()  # horloge de la centrale
                     continue
                 if typ == "DUH":
-                    raise ErreurTransmission(f"{hote}:{port} : message refusé par la centrale (format ou code non "
+                    raise RefusCentrale(f"{hote}:{port} : message refusé par la centrale (format ou code non "
                                              f"reconnu : vérifiez le protocole et les codes)")
                 erreurs.append(f"{hote}:{port} : réponse {typ}")
                 break
@@ -424,8 +440,15 @@ class Centrale:
                 self.g.sauver_file()
             seq, dest = self.envoyer_trame(proto, donnees, xdata, seq=el["seq"])
             self.g.noter(self, el, "ok", f"accusé par {dest} (séquence {seq:04d})")
+            if (self.c.get("fichiers") or {}).get("methode", "aucune") == "aucune" or not (
+                    el.get("spool_image") or el.get("spool_video")):
+                return True
+            el["essais"] = 0
+            el.pop("pas_avant", None)
             el["etape"] = "fichiers"
             self.g.sauver_file()
+            self.reveil_fichiers.set()
+            return False
         if el["etape"] == "fichiers":
             f = self.c.get("fichiers") or {}
             if f.get("methode", "aucune") != "aucune":
@@ -462,7 +485,7 @@ class Centrale:
             if not self.c.get("actif", True) or not self.g.config.get("actif", True):
                 self.etat, attente = "inactive", 5
                 continue
-            el = self.g.prochain(self.id)
+            el = self.g.prochain(self.id, "alarme")
             try:
                 if el is not None:
                     if self._traiter(el):
@@ -490,10 +513,54 @@ class Centrale:
                 if el is not None:
                     el["essais"] = el.get("essais", 0) + 1
                     el["erreur"] = str(e)
+                    if isinstance(e, RefusCentrale):
+                        # Cet élément est mis de côté : les alarmes suivantes passent devant lui
+                        attente, echecs = 0.05, 0
+                        if self._mettre_de_cote(el, e):
+                            self.g.sauver_file()
+                        continue
                     if echecs == 1:
                         self.g.noter(self, el, "erreur", f"{e} (nouvel essai automatique)")
                     self.g.sauver_file()
                 attente = min(60, 3 * echecs)
+
+    def _boucle_fichiers(self):
+        while not self.arret.is_set():
+            self.reveil_fichiers.wait(2.0)
+            self.reveil_fichiers.clear()
+            while not self.arret.is_set() and self.c.get("actif", True) and self.g.config.get("actif", True):
+                el = self.g.prochain(self.id, "fichiers")
+                if el is None:
+                    break
+                try:
+                    if self._traiter(el):
+                        self.g.retirer(el)
+                except Exception as e:  # noqa: BLE001  — le fil ne doit jamais s'arrêter
+                    el["essais"] = el.get("essais", 0) + 1
+                    el["erreur"] = str(e) or "connexion interrompue"
+                    if self._mettre_de_cote(el, el["erreur"]):
+                        self.g.sauver_file()
+
+    def _mettre_de_cote(self, el, e):
+        """Reporte un élément refusé ou un fichier non déposé. False s'il est abandonné (et retiré de la file)."""
+        n = el["essais"]
+        if el["etape"] == "alarme":
+            if n >= REFUS_MAX:
+                self.g.noter(self, el, "erreur", f"ALARME ABANDONNÉE après {n} refus : {e}")
+                self.g.prevenir(f"La centrale « {self.c.get('nom')} » refuse l'alarme de « {el.get('camera')} » : {e}")
+                self.g.retirer(el)
+                return False
+            el["pas_avant"] = time.time() + 300
+            self.g.noter(self, el, "erreur", f"{e} (nouvel essai dans 5 min, les autres alarmes continuent)")
+            return True
+        if time.time() - el.get("cree", 0) > FICHIER_ABANDON:
+            self.g.noter(self, el, "erreur", f"fichier abandonné après 2 jours : {e}")
+            self.g.retirer(el)
+            return False
+        el["pas_avant"] = time.time() + min(600, 15 * 2 ** min(n - 1, 6))
+        if n == 1:
+            self.g.noter(self, el, "erreur", f"l'alarme est passée, mais pas son fichier : {e} (nouvel essai automatique)")
+        return True
 
 
 # ---------------------------------------------------------------------------------------------
@@ -521,7 +588,7 @@ def classer(e):
         return tele["type"]
     niveau, ta = e.get("niveau"), e.get("type_action")
     if niveau == "alerte":
-        return ta if ta in ("liste_noire", "ivs") else "alerte"
+        return ta if ta in ("liste_noire", "ivs", "camera_perdue") else "alerte"
     if niveau == "action" and ta in LIBELLES:
         return ta
     if niveau == "info" and ta == "plaque":
@@ -629,12 +696,19 @@ class Telesurveillance:
             return n
 
     # --- file d'attente --------------------------------------------------------------------------
-    def prochain(self, ident):
+    def prochain(self, ident, etape):
+        """Premier élément à cette étape (« alarme » ou « fichiers »). Un élément mis de côté attend son heure."""
+        maintenant = time.time()
         with self.verrou:
-            for el in self.file["elements"]:
-                if el["centrale"] == ident:
-                    return el
-        return None
+            return next((el for el in self.file["elements"] if el["centrale"] == ident and el["etape"] == etape
+                         and el.get("pas_avant", 0) <= maintenant), None)
+
+    def prevenir(self, texte):
+        """Message visible dans Flux, pas seulement dans le journal de la page Télésurveillance."""
+        try:
+            self.fen.log_systeme(texte, "erreur")
+        except AttributeError:
+            pass
 
     def retirer(self, el):
         with self.verrou:
@@ -770,7 +844,7 @@ class Telesurveillance:
                 el["video_attendue"] = False
                 ce = self.centrales.get(el["centrale"])
                 if ce:
-                    ce.reveil.set()
+                    ce.reveil_fichiers.set()
             self.sauver_file()
 
     # --- test ------------------------------------------------------------------------------------

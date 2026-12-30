@@ -6,6 +6,7 @@ toutes les écritures passent par un verrou, et le mode WAL permet de lire penda
 
 import csv
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -470,5 +471,20 @@ class Base:
                 "visages": self._c.execute("SELECT COUNT(*) FROM visages").fetchone()[0],
                 "actions": self._c.execute("SELECT COUNT(*) FROM actions").fetchone()[0],
                 "aujourdhui": self._c.execute("SELECT COUNT(*) FROM actions WHERE ts>=?",
-                                              (time.time() - time.time() % 86400,)).fetchone()[0],
+                                              (time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1)),)).fetchone()[0],
             }
+
+
+def ouvrir_base(chemin):
+    """(Base, message). Une base abîmée est gardée de côté et remplacée par une neuve : Flux s'ouvre toujours."""
+    try:
+        return Base(chemin), None
+    except sqlite3.OperationalError:
+        raise  # disque plein, fichier occupé, droits : la base n'est pas abîmée
+    except sqlite3.DatabaseError as e:
+        marque = time.strftime("%Y%m%d-%H%M%S")
+        for suffixe in ("", "-wal", "-shm"):
+            if os.path.exists(chemin + suffixe):
+                os.replace(chemin + suffixe, f"{chemin}.abimee-{marque}{suffixe}")
+        return Base(chemin), (f"La base de données était illisible ({e}). Flux en a créé une neuve ; l'ancienne est "
+                              f"gardée : {os.path.basename(chemin)}.abimee-{marque}.")

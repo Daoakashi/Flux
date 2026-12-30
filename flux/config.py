@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import threading
+import time
 
 RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FICHIER_VERSION = os.path.join(RACINE, "version.json")
@@ -313,6 +314,9 @@ SCHEMA = [
     R("base.retention", "base", "Conserver les actions", "int", 90, "0 = sans limite.", None, 0, 3650, 1, " jours"),
 
     # --- Alertes et mail -----------------------------------------------------------------
+    R("alertes.camera_perdue", "alertes", "Prévenir si une caméra ne répond plus après", "int", 60,
+      "Alerte envoyée partout comme les autres (téléphone, mail, notifications). Une ligne indique aussi son retour. "
+      "0 = jamais.", None, 0, 3600, 10, " s", groupe="Alertes"),
     R("alertes.declencheur", "alertes", "Déclencher une alerte pour", "choix", "toutes",
       "« Inconnues » attend quelques secondes pour laisser le temps à la reconnaissance. La liste noire déclenche "
       "toujours une alerte.",
@@ -676,6 +680,20 @@ def profil_machine():
             "clips.largeur": 480, "clips.fps": 8, "lecteur.qualite": "720"}
 
 
+def _ecrire_sur_disque(chemin, contenu):
+    """Écriture atomique ET réellement sur le disque : une coupure de courant laisse l'ancien ou le nouveau fichier."""
+    tmp = chemin + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(contenu)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.chmod(tmp, 0o600)  # mots de passe des caméras : lisible seulement par ce compte (Linux)
+    except OSError:
+        pass
+    os.replace(tmp, chemin)
+
+
 class Config:
     """Valeurs des réglages + liste des flux. Sûr entre threads ; prévient les abonnés des changements."""
 
@@ -687,6 +705,9 @@ class Config:
         self.fenetre = {}
         self._abonnes = []
         self._lock = threading.RLock()
+        self._ecriture = threading.Lock()
+        self.avertissement = None    # message à montrer au démarrage (réglages repris d'une copie)
+        self.erreur_ecriture = None  # dernier enregistrement impossible
         self.charger()
 
     # --- accès ----------------------------------------------------------------
@@ -739,15 +760,22 @@ class Config:
         try:
             with open(self.chemin, encoding="utf-8") as f:
                 data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("contenu inattendu")
         except FileNotFoundError:  # premier lancement : réglages de départ adaptés à la machine
             with self._lock:
                 for cle, v in profil_machine().items():
                     if cle in PAR_CLE:
                         self._v[cle] = PAR_CLE[cle].valider(v)
             return
-        except (OSError, ValueError):
-            return
+        except (OSError, ValueError) as e:
+            data = self._reprendre_sauvegarde(e)
+            if data is None:
+                return
+        else:
+            self._sauvegarder_bon_fichier()
         valeurs = data.get("reglages", {})
+        valeurs = valeurs if isinstance(valeurs, dict) else {}
         # Migration depuis l'ancienne version (Vigie) : bloc "mail" et "animations"
         if "mail" in data and isinstance(data["mail"], dict):
             m = data["mail"]
@@ -769,6 +797,51 @@ class Config:
             self.flux = [f for f in data.get("flux", []) if isinstance(f, dict)]
             self.groupes = [g for g in data.get("groupes", []) if isinstance(g, dict) and g.get("nom")]
             self.fenetre = data.get("fenetre", {}) if isinstance(data.get("fenetre"), dict) else {}
+
+    def _sauvegarder_bon_fichier(self):
+        """Trois copies tournantes des réglages lisibles (une par démarrage où ils ont changé)."""
+        try:
+            with open(self.chemin, "rb") as f:
+                contenu = f.read()
+            copies = [f"{self.chemin}.bak{i}" for i in (1, 2, 3)]
+            if os.path.isfile(copies[0]):
+                with open(copies[0], "rb") as f:
+                    if f.read() == contenu:
+                        return
+            for a, b in ((copies[1], copies[2]), (copies[0], copies[1])):
+                if os.path.isfile(a):
+                    os.replace(a, b)
+            _ecrire_sur_disque(copies[0], contenu)
+        except OSError:
+            pass
+
+    def _reprendre_sauvegarde(self, erreur):
+        """Réglages illisibles : le fichier est gardé de côté et la copie la plus récente est reprise."""
+        abime = f"{self.chemin}.abime-{time.strftime('%Y%m%d-%H%M%S')}"
+        for i in (1, 2, 3):
+            copie = f"{self.chemin}.bak{i}"
+            try:
+                with open(copie, encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            try:
+                os.replace(self.chemin, abime)
+            except OSError:
+                pass
+            self.avertissement = (f"Le fichier de réglages était illisible : la copie du "
+                                  f"{time.strftime('%d/%m à %H:%M', time.localtime(os.path.getmtime(copie)))} a été "
+                                  "reprise. Vérifiez vos caméras et vos derniers réglages.")
+            return data
+        try:
+            os.replace(self.chemin, abime)
+        except OSError:
+            pass
+        self.avertissement = (f"Le fichier de réglages est illisible ({erreur}) et aucune copie n'existe : Flux repart "
+                              f"avec les réglages d'origine. L'ancien fichier est gardé : {os.path.basename(abime)}.")
+        return None
 
     def exporter_dict(self, avec_secrets=False, pour_partage=False):
         """pour_partage : retire tous les mots de passe et jetons (fichier d'export à partager)."""
@@ -799,14 +872,13 @@ class Config:
         return changes
 
     def sauver(self):
-        donnees = self.exporter_dict()
-        tmp = self.chemin + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(donnees, f, indent=2, ensure_ascii=False)
-            os.replace(tmp, self.chemin)  # écriture atomique : jamais de fichier à moitié écrit
-        except OSError:
-            pass
+        with self._ecriture:  # deux fils n'écrivent jamais en même temps
+            donnees = self.exporter_dict()
+            try:
+                _ecrire_sur_disque(self.chemin, json.dumps(donnees, indent=2, ensure_ascii=False).encode("utf-8"))
+                self.erreur_ecriture = None
+            except OSError as e:
+                self.erreur_ecriture = str(e)  # affichée par l'interface (disque plein, dossier protégé)
 
     def importer_fichier(self, chemin):
         with open(chemin, encoding="utf-8") as f:

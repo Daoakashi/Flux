@@ -9,6 +9,7 @@ import base64
 import os
 import secrets
 import sys
+import time
 
 from .config import RACINE
 
@@ -67,10 +68,24 @@ def _creer_cle():
 def cle():
     global _cle
     if _cle is None:
-        try:
-            _cle = _lire_cle()
-        except (OSError, ValueError):
-            _cle = _creer_cle()
+        for essai in range(6):
+            try:
+                _cle = _lire_cle()
+                break
+            except FileNotFoundError:
+                _cle = _creer_cle()
+                break
+            except ValueError:  # contenu abîmé : gardé de côté, jamais effacé
+                try:
+                    os.replace(FICHIER_CLE, f"{FICHIER_CLE}.abimee-{int(time.time())}")
+                except OSError:
+                    pass
+                _cle = _creer_cle()
+                break
+            except OSError:  # fichier bloqué un instant (antivirus, sauvegarde) : on attend, on ne remplace rien
+                if essai == 5:
+                    raise
+                time.sleep(0.2)
     return _cle
 
 
@@ -95,5 +110,5 @@ def dechiffrer(valeur, contexte="flux"):
     try:
         brut = base64.urlsafe_b64decode(valeur[len(PREFIXE):])
         return AESGCM(cle()).decrypt(brut[:12], brut[12:], contexte.encode()).decode()
-    except (InvalidTag, ValueError):
+    except (InvalidTag, ValueError, OSError):
         return ""

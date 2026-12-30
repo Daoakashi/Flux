@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QDialog, QGraphicsOpacityEffect, QH
                                QWidget)
 
 from . import theme
-from .base import Base
+from .base import ouvrir_base
 from . import config as module_config
 from .config import DOSSIER_MODELES, FICHIER_BASE, RACINE, Config, identite, niveau_effectif
 from .page_cameras import PageCameras
@@ -142,7 +142,9 @@ def charger(signal_etape, cfg):
     """Préparation en arrière-plan pendant l'écran de démarrage."""
     debut = time.time()
     signal_etape("Ouverture de la base de données…", 0.15)
-    base = Base(FICHIER_BASE)
+    base, abimee = ouvrir_base(FICHIER_BASE)
+    if abimee:
+        cfg.avertissement = " ".join(x for x in (cfg.avertissement, abimee) if x)
     base.purger(cfg.get("base.retention"))
     signal_etape("Détection de la carte graphique…", 0.35)
     info = vision.info_appareil()  # importe PyTorch : la partie la plus longue
@@ -485,6 +487,8 @@ class FenetrePrincipale(QMainWindow):
         self.mailer.start()
         self.notifieur = Notifieur(cfg, self.log_systeme)
         self.notifieur.start()
+        from .reprise import FileReprise
+        self.reprise_serveur = FileReprise("serveur", self._refaire_serveur, self.log_systeme)
         self.cats_notifier = []
         self.categories_changees()
         self.etat_maj = ""
@@ -509,6 +513,10 @@ class FenetrePrincipale(QMainWindow):
         self._raccourcis()
         # verrouillage de l'écran après inactivité (code administrateur, le même que pour le kiosque)
         self.verrou = verrou.Verrou(self)
+        if cfg.avertissement:  # réglages ou base repris d'une copie : à dire clairement, une fois l'interface prête
+            message = cfg.avertissement
+            self.log_systeme(message, "erreur")
+            QTimer.singleShot(1500, lambda: self.toasts.montrer(message, "erreur", 30000))
         if cfg.get("verrouillage.actif") and not verrou.code_defini():
             QTimer.singleShot(4000, lambda: self.toast(
                 "Verrouillage de l'écran inactif : définissez le code administrateur (Réglages › Verrouillage de l'écran).",
@@ -908,6 +916,10 @@ class FenetrePrincipale(QMainWindow):
 
     def toast(self, texte, genre="info"):
         self.toasts.montrer(texte, genre)
+        if genre in ("alerte", "erreur"):  # visible aussi sur un mur vidéo en plein écran
+            for g in getattr(getattr(self, "page_cameras", None), "groupes", []):
+                if getattr(g, "plein_ecran", None) is not None:
+                    g.plein_ecran.toasts.montrer(texte, genre)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -1020,6 +1032,11 @@ class FenetrePrincipale(QMainWindow):
     def categories_changees(self):
         self.cats_notifier = [c for c in self.base.categories_journal() if c["notifier"]]
 
+    @staticmethod
+    def _sorte(e):
+        """Sorte d'alerte, pour l'anti-spam : chaque flèche, zone ou panne a son propre délai."""
+        return f"{e.get('type_action') or e.get('niveau')}|{e.get('ivs') or ''}"
+
     def _notifier(self, e):
         """Décide si un événement part en notification (alerte, liste noire, catégorie marquée)."""
         cfg = self.cfg
@@ -1028,7 +1045,7 @@ class FenetrePrincipale(QMainWindow):
         quand = cfg.get("notif.quand")
         prioritaire = e.get("prioritaire", False)
         if e["niveau"] == "alerte" and (prioritaire or quand == "alertes"):
-            self.notifieur.notifier(e["source"], e["texte"], e.get("jpeg"), prioritaire)
+            self.notifieur.notifier(e["source"], e["texte"], e.get("jpeg"), prioritaire, sorte=self._sorte(e))
             return
         if not self.cats_notifier or e["niveau"] not in ("action", "alerte"):
             return
@@ -1041,7 +1058,7 @@ class FenetrePrincipale(QMainWindow):
         noms = [c["nom"] for c in self.cats_notifier if correspond(action, c["regles"])]
         if noms:
             self.notifieur.notifier(e["source"], e["texte"], e.get("jpeg"), False,
-                                    {"categories": noms})
+                                    {"categories": noms}, sorte=self._sorte(e))
 
     # --- vidéos des passages ------------------------------------------------------------------
     def _video_prete(self, e):
@@ -1193,8 +1210,16 @@ class FenetrePrincipale(QMainWindow):
         else:
             self.st_niveau.setText("Détection désactivée")
             self.st_niveau.setStyleSheet(f"color: {C['attention']}; font-weight: 600;")
-        actives = sum(1 for p in self.page_cameras.pages if p.en_cours())
-        self.st_cameras.setText(f"{actives}/{len(self.page_cameras.pages)} caméra(s) active(s)")
+        pages = self.page_cameras.pages
+        actives = sum(1 for p in pages if p.recoit_image())
+        pannes = [p.nom for p in pages if p.voulue_sans_image()]
+        self.st_cameras.setText(f"{actives}/{len(pages)} caméra(s) active(s)"
+                                + (f"  ·  {len(pannes)} en panne : {', '.join(pannes[:3])}" if pannes else ""))
+        self.st_cameras.setStyleSheet(f"color: {C['danger']}; font-weight: 600;" if pannes else "")
+        if self.cfg.erreur_ecriture and self.cfg.erreur_ecriture != getattr(self, "_err_cfg", None):
+            self.log_systeme(f"Réglages non enregistrés : {self.cfg.erreur_ecriture} (disque plein ou dossier protégé ?)",
+                             "erreur")
+        self._err_cfg = self.cfg.erreur_ecriture
         s = self.base.statistiques()
         self.st_base.setText(f"Base : {s['personnes']} personnes · {s['aujourdhui']} actions aujourd'hui")
         self.st_mail.setText(f"Mails → {self.cfg.get('mail.destinataire') or '(sans destinataire)'}"
@@ -1245,26 +1270,27 @@ class FenetrePrincipale(QMainWindow):
         if not auto:
             self.toast("Envoi du journal en cours…")
 
-    def _alerte_mail(self, source, texte, jpeg, prioritaire=False):
+    def _alerte_mail(self, source, texte, jpeg, prioritaire=False, sorte="alerte"):
         par_serveur = bool(self.cfg.get("mail.serveur_flux"))
         if not self.cfg.get("mail.actif") and not par_serveur:
             return
         maintenant = time.time()
-        if prioritaire or maintenant - self.dernier_mail.get(source, 0) >= self.cfg.get("mail.delai") * 60:
-            ignorees = self.supprimees.pop(source, 0)
+        cle = (source, sorte)
+        if prioritaire or not 0 <= maintenant - self.dernier_mail.get(cle, 0) < self.cfg.get("mail.delai") * 60:
+            ignorees = self.supprimees.pop(cle, 0)
             corps = f"{texte}\nCaméra : {source}\nDate : {datetime.now():%d/%m/%Y à %H:%M:%S}\n"
             if ignorees:
                 corps += (f"\n{ignorees} autre(s) alerte(s) pendant le délai d'attente "
                           f"({self.cfg.get('mail.delai'):g} min) n'ont pas déclenché de mail.\n")
             if self.cfg.get("mail.actif"):
                 pieces = [(f"{slug(source)}_{datetime.now():%H%M%S}.jpg", jpeg)] if jpeg and self.cfg.get("mail.photo") else []
-                self.mailer.envoyer(f"[{identite(self.cfg)['nom']}] {texte} - {source}", corps, pieces)
+                self.mailer.envoyer(f"[{identite(self.cfg)['nom']}] {texte} - {source}", corps, pieces, garder=True)
             if par_serveur:
                 self._alerte_par_serveur(source, texte + (f" (+{ignorees} autre(s) pendant le délai)" if ignorees else ""),
                                          prioritaire)
-            self.dernier_mail[source] = maintenant
+            self.dernier_mail[cle] = maintenant
         else:
-            self.supprimees[source] = self.supprimees.get(source, 0) + 1
+            self.supprimees[cle] = self.supprimees.get(cle, 0) + 1
 
     def _alerte_par_serveur(self, source, texte, prioritaire):
         """Le serveur Flux envoie le mail (bot) aux personnes autorisées : requête signée par la clé de ce PC."""
@@ -1279,12 +1305,33 @@ class FenetrePrincipale(QMainWindow):
             if n:
                 self.log_systeme(f"Alerte envoyée par mail à {n} personne(s) (serveur Flux)", "info", source)
 
+        corps = {"camera": source, "texte": texte[:300], "heure": int(time.time()), "prioritaire": bool(prioritaire)}
+
+        def envoyer():
+            try:
+                return enreg.requete("/api/machine/alerte", corps)
+            except Exception as e:  # noqa: BLE001
+                if getattr(e, "code", 0) in (0, 429, 500, 502, 503, 504) and self.reprise_serveur.ajouter("serveur", corps):
+                    raise RuntimeError(f"{e} ; elle partira dès que la connexion revient") from None
+                raise
+
         def echec(texte_erreur):
             self.log_systeme(f"Alerte par mail (serveur Flux) non envoyée : {texte_erreur}", "erreur", source)
-        en_arriere_plan(lambda: enreg.requete("/api/machine/alerte", {"camera": source, "texte": texte[:300],
-                                                                      "heure": int(time.time()),
-                                                                      "prioritaire": bool(prioritaire)}),
-                        fini, echec)
+        en_arriere_plan(envoyer, fini, echec)
+
+    def _refaire_serveur(self, _voie, corps):
+        from .reprise import ErreurDefinitive
+        enreg = getattr(getattr(self.page_mobile, "serveur", None), "enregistreur", None)
+        if not self.cfg.get("mail.serveur_flux"):
+            raise ErreurDefinitive("option désactivée")
+        if enreg is None:
+            raise RuntimeError("serveur FluxLite arrêté")
+        try:
+            enreg.requete("/api/machine/alerte", corps)
+        except Exception as e:  # noqa: BLE001
+            if getattr(e, "code", 0) not in (0, 429, 500, 502, 503, 504):
+                raise ErreurDefinitive(str(e)) from None
+            raise
 
     # --- boucle d'affichage -------------------------------------------------------------------
     def _rafraichir(self):
@@ -1301,6 +1348,9 @@ class FenetrePrincipale(QMainWindow):
                 e = self.evenements.get_nowait()
             except queue.Empty:
                 break
+            if e.get("relecture"):  # vidéo revue dans le Lecteur : affichée en direct, jamais une vraie alerte
+                self.page_journal.ajouter(e["heure"], e["source"], f"{e['texte']} (relecture)", e["niveau"])
+                continue
             e = self.plugins.filtrer(e)  # un plugin peut modifier ou retenir l'événement (ex. secteur désarmé)
             if e is None:
                 continue
@@ -1332,7 +1382,7 @@ class FenetrePrincipale(QMainWindow):
                 if e.get("alarme") or self.cfg.get("ivs.son_alertes"):
                     self.alarme.jouer()
                 self.toast(f"{e['source']} · {e['texte']}", "alerte")
-                self._alerte_mail(e["source"], e["texte"], e.get("jpeg"), e.get("prioritaire", False))
+                self._alerte_mail(e["source"], e["texte"], e.get("jpeg"), e.get("prioritaire", False), self._sorte(e))
                 if self.pile.currentWidget() is not self.page_journal:
                     self._alertes_non_vues += 1
                     self.nav["journal"].compteur = self._alertes_non_vues
@@ -1422,6 +1472,10 @@ def main():
     app.setApplicationName(ident["nom"])
     app.setApplicationVersion(module_config.APP_VERSION)
     app.setStyle("Fusion")
+    from PySide6.QtCore import QLibraryInfo, QTranslator
+    app.traducteur = QTranslator(app)  # boutons des fenêtres de Qt en français (« Oui / Non » au lieu de « Yes / No »)
+    if app.traducteur.load("qtbase_fr", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(app.traducteur)
     app.setWindowIcon(icone_application())
     theme.appliquer(cfg, app)
     garde = {}
@@ -1449,12 +1503,12 @@ def main():
 
         def echec(msg):
             ecran.etape(f"Erreur : {msg}", 1.0)
-            QTimer.singleShot(2500, lambda: ouvrir(Base(FICHIER_BASE), {}))
+            QTimer.singleShot(2500, lambda: ouvrir(ouvrir_base(FICHIER_BASE)[0], {}))
 
         t = Tache(charger, ch.etape.emit, cfg)
         t.fini.connect(lambda r: QTimer.singleShot(150, lambda: termine(r)))
         t.echec.connect(echec)
         garde["tache"], garde["chargement"], garde["ecran"] = t.lancer(), ch, ecran
     else:
-        ouvrir(Base(FICHIER_BASE), {})
+        ouvrir(ouvrir_base(FICHIER_BASE)[0], {})
     sys.exit(app.exec())

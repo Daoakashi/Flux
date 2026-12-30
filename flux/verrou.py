@@ -187,6 +187,7 @@ class EcranVerrou(QWidget):
     """Couvre toute la fenêtre. Caméras visibles : fond transparent, seul le bandeau du bas réagit."""
 
     def __init__(self, fen, verrou):
+        """fen : la fenêtre à couvrir (Flux, ou un mur vidéo en plein écran)."""
         from .widgets import Bouton
         from .theme import C
         super().__init__(fen)
@@ -257,6 +258,7 @@ class Verrou(QObject):
         self.derniere = time.monotonic()
         self.erreurs = 0
         self.bloque_jusqua = 0.0
+        self.ecrans_murs = []
         self.ecran = EcranVerrou(fen, self)
         self.ecran.hide()
         QApplication.instance().installEventFilter(self)
@@ -299,7 +301,21 @@ class Verrou(QObject):
         self.ecran.show()
         self.ecran.raise_()
         self.ecran.code.setFocus()
+        # Mur vidéo en plein écran : il cache la fenêtre principale, le code doit pouvoir se taper dessus
+        for mur in self._murs():
+            e = EcranVerrou(mur, self)
+            e.preparer(visibles)
+            e.setGeometry(mur.rect())
+            e.show()
+            e.raise_()
+            mur.activateWindow()
+            e.code.setFocus()
+            self.ecrans_murs.append(e)
         return True
+
+    @staticmethod
+    def _murs():
+        return [w for w in QApplication.topLevelWidgets() if getattr(w, "est_mur", False) and w.isVisible()]
 
     def essayer(self, code):
         if self.attente_restante() > 0:
@@ -308,6 +324,13 @@ class Verrou(QObject):
             self.verrouille = False
             self.erreurs = 0
             self.ecran.hide()
+            for e in self.ecrans_murs:
+                try:
+                    e.hide()
+                    e.deleteLater()
+                except RuntimeError:  # mur fermé entre-temps
+                    pass
+            self.ecrans_murs = []
             self.derniere = time.monotonic()
             return True
         self.erreurs += 1
@@ -322,7 +345,7 @@ class Verrou(QObject):
     def _dans_ecran(self, obj):
         w = obj if isinstance(obj, QWidget) else None
         while w is not None:
-            if w is self.ecran.bandeau:
+            if w.objectName() == "bandeauVerrou":
                 return True
             w = w.parentWidget()
         return False
@@ -333,6 +356,10 @@ class Verrou(QObject):
             self.derniere = time.monotonic()
         if obj is self.fen and t == QEvent.Type.Resize and self.verrouille:
             self.ecran.setGeometry(self.fen.rect())
+        if t == QEvent.Type.Resize and self.ecrans_murs and getattr(obj, "est_mur", False):
+            for e2 in self.ecrans_murs:
+                if e2.parentWidget() is obj:
+                    e2.setGeometry(obj.rect())
         if self.verrouille and t == QEvent.Type.Shortcut:
             return True  # raccourcis (QShortcut n'est pas un widget) : aucun pendant le verrouillage
         if self.verrouille and t in BLOQUES and isinstance(obj, QWidget):

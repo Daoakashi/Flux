@@ -1,3 +1,24 @@
+Beta Version 0.17.2 beta (bêta fermée)
+* Alertes : plus rien ne se perd
+  - Caméra débranchée ou en panne : une alerte part au bout de 60 s (téléphone, mail, notifications), puis un message à
+    son retour. Délai réglable, 0 = jamais. La barre d'état nomme les caméras en panne.
+  - Centrale d'alarme : une image qui ne part pas ou une alarme refusée ne bloque plus les alarmes suivantes. Nouvel
+    événement « Caméra perdue » (SIA UT / UJ, Contact ID 380), à cocher dans chaque centrale après accord avec elle.
+  - Anti-spam par sorte d'alerte : « Personne détectée » ne cache plus « Sortie de secours ».
+  - Internet coupé : notifications et mails d'alerte gardés sur le disque, puis envoyés au retour (24 h au plus).
+  - Lecteur : revoir une vidéo ne crée plus de vraies alertes.
+  - Mur vidéo en plein écran : les alertes s'y affichent, et le code de déverrouillage s'y tape.
+* Détection
+  - Flèche placée hors d'une zone : elle fonctionne. Entrée et sortie signalées même avec une seule zone.
+  - Deux flèches du même nom ne se mélangent plus ; contourner une flèche ne compte plus.
+  - « Immobile » n'apparaît plus pour quelqu'un qui marche. Une personne avec un petit chien n'est plus ignorée.
+* Solidité
+  - Une caméra figée ne retarde plus les autres. Une caméra arrêtée toute seule est relancée.
+  - Enregistrement manuel : un fichier toutes les 5 minutes, vitesse exacte, repris au redémarrage. Dossier inaccessible :
+    la caméra continue.
+  - Réglages : trois copies automatiques, reprises si le fichier est abîmé. Base abîmée : Flux s'ouvre quand même.
+  - Fenêtres de confirmation en français (« Oui / Non »).
+
 Beta Version 0.17.1 beta (bêta fermée)
 * Boost matériel : corrections
   - Les caméras s'affichent tout de suite : la mesure et le chargement du boost se font en arrière-plan, puis le boost

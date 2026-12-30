@@ -447,6 +447,16 @@ def zones_options(o):
     return [{"nom": "Zone 1", "rect": tuple(z)}] if z else []
 
 
+def rectangle_utile(zones, fleches=None):
+    """Rectangle (0-1) qui contient toutes les zones et tous les couloirs de flèches."""
+    rects = [z["rect"] for z in zones]
+    for f in fleches or []:
+        (ax, ay), (bx, by), g = f["a"], f["b"], f["largeur"] + 0.05
+        rects.append((min(ax, bx) - g, min(ay, by) - 2 * g, max(ax, bx) + g, max(ay, by) + 2 * g))
+    return (max(0.0, min(r[0] for r in rects)), max(0.0, min(r[1] for r in rects)),
+            min(1.0, max(r[2] for r in rects)), min(1.0, max(r[3] for r in rects)))
+
+
 def obtenir_detecteur(nom, rappel=None):
     """Un exemplaire de chaque modèle de détection, partagé par tous les flux (avec un verrou)."""
     chemin = assurer_modele(nom, rappel)
@@ -690,7 +700,10 @@ class Piste:
         self.dans_zone = None
         self.dans_zones = {}  # nom de zone -> dedans (multi-zones)
         self.immobile_depuis = t
+        self.ancre = None  # position de référence pour « immobile depuis… »
         self.stationnement_signale = False
+        self.signalee = False   # apparition inscrite (avec des zones : seulement une fois entrée dans l'une d'elles)
+        self.hors_depuis = None  # instant où la personne a quitté toutes les zones
         self.alerte_envoyee = False
         self.alerte_liste_noire = None  # id de la fiche déjà signalée (liste noire)
         self.meilleur_visage = None  # (taille, embedding, miniature)
@@ -747,7 +760,12 @@ class Traqueur:
             if meilleur is not None:
                 libres.remove(meilleur)
                 p = self.pistes[meilleur]
-                if math.hypot(cx - (p.box[0] + p.box[2]) / 2, cy - (p.box[1] + p.box[3]) / 2) > diag * 0.08:
+                # Déplacement mesuré depuis une position de référence, pas d'une image à la suivante : sinon, plus le
+                # PC analyse vite, plus une personne qui marche paraît immobile.
+                if p.ancre is None:
+                    p.ancre = ((p.box[0] + p.box[2]) / 2, (p.box[1] + p.box[3]) / 2)
+                if math.hypot(cx - p.ancre[0], cy - p.ancre[1]) > diag * 0.25:
+                    p.ancre = (cx, cy)
                     p.immobile_depuis = t
                     p.stationnement_signale = False
                 p.box, p.conf, p.vue = list(box), conf, t
@@ -903,10 +921,7 @@ class Pipeline:
         résolution pour les personnes de la zone, et plus vite. None = image entière."""
         if not self._zs or not self.cfg.get("detection.recadrage_zones"):
             return None
-        x1 = min(z["rect"][0] for z in self._zs)
-        y1 = min(z["rect"][1] for z in self._zs)
-        x2 = max(z["rect"][2] for z in self._zs)
-        y2 = max(z["rect"][3] for z in self._zs)
+        x1, y1, x2, y2 = rectangle_utile(self._zs, getattr(self, "_fl", None))
         mx, my = 0.08 * (x2 - x1) + 0.02, 0.08 * (y2 - y1) + 0.02
         x1, y1, x2, y2 = max(0.0, x1 - mx), max(0.0, y1 - my), min(1.0, x2 + mx), min(1.0, y2 + my)
         if (x2 - x1) * (y2 - y1) > 0.7:
@@ -996,7 +1011,9 @@ class Pipeline:
                     continue
                 inter = max(0.0, min(p[2], b[2]) - max(p[0], b[0])) * max(0.0, min(p[3], b[3]) - max(p[1], b[1]))
                 aire_a = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
-                if inter / (aire_p + aire_a - inter) >= 0.4 or inter / min(aire_p, aire_a) >= 0.75:
+                # l'inclusion seule ne suffit pas : un petit chien aux pieds de son maître n'est pas son maître
+                if inter / (aire_p + aire_a - inter) >= 0.4 or (
+                        inter / min(aire_p, aire_a) >= 0.75 and min(aire_p, aire_a) >= 0.5 * max(aire_p, aire_a)):
                     ecartee = True
                     break
             if not ecartee:
@@ -1082,7 +1099,8 @@ class Pipeline:
             for j in nms([boites[i] for i in idx], [scores[i] for i in idx], seuil_iou):
                 i = idx[j]
                 x1, y1, x2, y2 = (int(v) for v in boites[i])
-                if not self._dans_zone((x1, y1, x2, y2), w, h):
+                # Les personnes hors des zones sont suivies aussi (entrées, sorties, flèches), sans alerte de zone
+                if groupe != 0 and not self._dans_zone((x1, y1, x2, y2), w, h):
                     continue
                 if scores[i] < conf_min:  # suivi renforcé : seulement pour une personne déjà suivie
                     if groupe == 0:
@@ -1109,6 +1127,8 @@ class Pipeline:
             animaux = {tuple(int(v) for v in q.box[:4]) for q in self.traqueur.pistes if q.animal}
             if animaux:
                 personnes = [p for p in personnes if tuple(int(v) for v in p[:4]) not in animaux]
+        if self._zs:  # affichage, comptage et état « alerte » : seulement ce qui est dans une zone
+            personnes = [p for p in personnes if self._dans_zone(p[:4], w, h)]
         seuil_sur = float(self.cfg.get("detection.confiance_confirmation") or 0)
         if seuil_sur > 0:  # silhouettes douteuses jamais confirmées : ni cadre ni compteur à l'écran
             sures = {tuple(int(v) for v in q.box[:4]) for q in self.traqueur.pistes if q.confirmee}
@@ -1351,10 +1371,17 @@ class Pipeline:
                     continue
             if not p.confirmee and p.vues >= confirmation:
                 p.confirmee = True
-                self._action(p, "apparition", "Apparition", frame, enregistrer)
             if not p.confirmee:
                 continue
-            self._resoudre_identite(p, frame, enregistrer, t)
+            en_zone = self._dans_zone(p.box, w, h)
+            if en_zone:
+                p.hors_depuis = None
+                if not p.signalee:
+                    p.signalee = True
+                    if self._zs and p.dans_zones:  # déjà suivie hors de la zone : sa présence commence maintenant
+                        p.debut = p.immobile_depuis = t
+                    self._action(p, "apparition", "Apparition", frame, enregistrer)
+                self._resoudre_identite(p, frame, enregistrer, t)
             for z in self._zs:
                 dedans = self._dans_rect(p.box, w, h, z)
                 avant = p.dans_zones.get(z["nom"])
@@ -1367,6 +1394,13 @@ class Pipeline:
                 p.dans_zones[z["nom"]] = dedans
             if self._fl:
                 self._verifier_fleches(p, frame, w, h, enregistrer)
+            if not en_zone:  # hors des zones : seulement les entrées, les sorties et les flèches
+                if p.signalee:
+                    p.hors_depuis = p.hors_depuis or t
+                    if t - p.hors_depuis > delai:  # partie pour de bon : un retour comptera comme un nouveau passage
+                        self._depart(p, p.hors_depuis, w, enregistrer)
+                        p.signalee = p.alerte_envoyee = p.stationnement_signale = False
+                continue
             if not p.stationnement_signale and t - p.immobile_depuis >= self.cfg.get("base.stationnement"):
                 p.stationnement_signale = True
                 self._action(p, "stationnement", f"Immobile depuis {t - p.immobile_depuis:.0f} s", frame, enregistrer)
@@ -1388,18 +1422,20 @@ class Pipeline:
         if self._fl:
             self.suivi_ivs.oublier(q.id for q in self.traqueur.pistes)
         for p in perdues:
-            if p.confirmee:
-                duree = p.vue - p.debut
-                detail = f"Présence {duree:.0f} s, déplacement {p.distance() / max(w, 1) * 100:.0f} % de l'image"
-                if p.expression_dominante():
-                    detail += f", expression dominante : {p.expression_dominante()}"
-                self._action(p, "depart", detail, None, enregistrer)
+            if p.signalee:
+                self._depart(p, p.vue, w, enregistrer)
 
         sortie = []
         for p in pistes:
-            if p.confirmee:
+            if p.confirmee and self._dans_zone(p.box, w, h):
                 sortie.append({"id": p.id, "box": p.box, "personne": p.personne})
         return sortie
+
+    def _depart(self, p, fin, w, enregistrer):
+        detail = f"Présence {max(0.0, fin - p.debut):.0f} s, déplacement {p.distance() / max(w, 1) * 100:.0f} % de l'image"
+        if p.expression_dominante():
+            detail += f", expression dominante : {p.expression_dominante()}"
+        self._action(p, "depart", detail, None, enregistrer)
 
     def _verifier_fleches(self, p, frame, w, h, enregistrer):
         """IVS : la personne a-t-elle suivi une flèche de A vers B ? (tout son cadre compte, pas seulement les pieds)"""

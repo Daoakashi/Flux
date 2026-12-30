@@ -50,6 +50,7 @@ def fleches_options(o):
     for i, f in enumerate(fl[:MAX_FLECHES]):
         n = normaliser_fleche(f, i)
         if n:
+            n["cle"] = i  # deux flèches peuvent porter le même nom : le suivi les distingue par leur numéro
             sortie.append(n)
     return sortie
 
@@ -57,6 +58,7 @@ def fleches_options(o):
 def copie_fleche(f):
     c = dict(f)
     c["a"], c["b"] = tuple(f["a"]), tuple(f["b"])
+    c.pop("cle", None)
     return c
 
 
@@ -128,7 +130,7 @@ class SuiviFleches:
         demi_l = max(0.0, (box[2] - box[0]) / 2) * 0.5  # tolérance : un quart de la largeur du cadre
         points = [(px / W, py / H) for px, py, *_ in (historique or [])]
         for f in fleches:
-            cle = (piste_id, f["nom"])
+            cle = (piste_id, f.get("cle", f["nom"]))
             e = self.etats.get(cle)
             if e is None:
                 e = {"tmin": None, "fait": False, "point": (x, y), "vu": maintenant, "n": 0}
@@ -141,7 +143,7 @@ class SuiviFleches:
             for (px, py) in nouveaux + [(x, y)]:
                 ok, t = self._dans_couloir(f, px, py, demi_l, w, h)
                 if (px, py) == (x, y):
-                    ok = ok or dedans_maintenant
+                    ok = ok or (dedans_maintenant and -0.15 <= t <= 1.15)  # à côté de la flèche, pas au-delà
                 if not ok:
                     continue
                 if e["fait"]:
@@ -158,7 +160,7 @@ class SuiviFleches:
     def _heriter(self, f, e, point, maintenant):
         meilleur = None
         for nom, ancien, quand in self.perdus:
-            if nom != f["nom"] or maintenant - quand > self.HERITAGE_S:
+            if nom != f.get("cle", f["nom"]) or maintenant - quand > self.HERITAGE_S:
                 continue
             d = math.hypot(point[0] - ancien["point"][0], point[1] - ancien["point"][1])
             if d <= self.HERITAGE_DIST and (meilleur is None or d < meilleur[0]):

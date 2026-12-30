@@ -26,6 +26,13 @@ class ErreurNotification(Exception):
     pass
 
 
+class ErreurTemporaire(ErreurNotification):
+    """Internet coupé ou service en panne : l'envoi sera refait plus tard."""
+
+
+DUREES_REPRISE = {"appel": 600}  # un appel en retard de plus de 10 min n'a plus de sens ; 24 h pour le reste
+
+
 def numeros(texte):
     return [n.strip().replace(" ", "") for n in str(texte or "").replace(";", ",").split(",") if n.strip()]
 
@@ -44,11 +51,14 @@ def _requete(url, donnees=None, entetes=None, methode=None, delai=DELAI_RESEAU):
             corps = j.get("description") or j.get("message") or j.get("error") or corps
         except ValueError:
             pass
-        raise ErreurNotification(f"HTTP {e.code} : {corps.strip() or e.reason}") from None
+        classe = ErreurTemporaire if e.code in (408, 425, 429) or e.code >= 500 else ErreurNotification
+        raise classe(f"HTTP {e.code} : {corps.strip() or e.reason}") from None
     except urllib.error.URLError as e:
-        raise ErreurNotification(f"connexion impossible ({e.reason})") from None
+        raise ErreurTemporaire(f"connexion impossible ({e.reason})") from None
     except TimeoutError:
-        raise ErreurNotification("pas de réponse du serveur") from None
+        raise ErreurTemporaire("pas de réponse du serveur") from None
+    except OSError as e:
+        raise ErreurTemporaire(f"connexion interrompue ({e})") from None
 
 
 def _multipart(champs, fichiers):
@@ -293,21 +303,39 @@ class Notifieur(threading.Thread):
         super().__init__(daemon=True, name="flux-notifications")
         self.cfg, self.log = cfg, log
         self.file = queue.Queue()
-        self.derniers = {}  # caméra -> heure du dernier envoi
-        self.ignorees = {}  # caméra -> notifications retenues par le délai
+        self.derniers = {}  # (caméra, sorte d'alerte) -> heure du dernier envoi
+        self.ignorees = {}  # (caméra, sorte d'alerte) -> notifications retenues par le délai
         self._erreurs = {}
+        from .reprise import FileReprise
+        self.reprise = FileReprise("notifications", self._refaire, log)
+        if self.reprise.en_attente():  # Flux a été fermé pendant une coupure
+            self.reprise.start()
 
-    def notifier(self, source, texte, photo=None, prioritaire=False, extra=None):
+    def _refaire(self, canal, d):
+        from .reprise import ErreurDefinitive
+        if not self.cfg.get("notif.actif") or canal not in canaux_actifs(self.cfg):
+            raise ErreurDefinitive("canal désactivé")
+        try:
+            envoyer_canal(canal, self.cfg, d["titre"], d["texte"], d["photo"], d["prioritaire"], d["extra"])
+        except ErreurTemporaire:
+            raise
+        except ErreurNotification as e:
+            raise ErreurDefinitive(str(e)) from None
+        self._erreurs.pop(canal, None)
+
+    def notifier(self, source, texte, photo=None, prioritaire=False, extra=None, sorte="alerte"):
         """Appelée depuis l'interface pour une alerte. Applique l'interrupteur général et l'anti-spam."""
         cfg = self.cfg
         if not cfg.get("notif.actif") or not canaux_actifs(cfg):
             return False
         maintenant = time.time()
-        if not prioritaire and maintenant - self.derniers.get(source, 0) < cfg.get("notif.delai") * 60:
-            self.ignorees[source] = self.ignorees.get(source, 0) + 1
+        # Délai par caméra ET par sorte d'alerte : « Personne détectée » ne cache plus « Sortie de secours »
+        cle = (source, sorte)
+        if not prioritaire and 0 <= maintenant - self.derniers.get(cle, 0) < cfg.get("notif.delai") * 60:
+            self.ignorees[cle] = self.ignorees.get(cle, 0) + 1
             return False
-        self.derniers[source] = maintenant
-        n = self.ignorees.pop(source, 0)
+        self.derniers[cle] = maintenant
+        n = self.ignorees.pop(cle, 0)
         corps = f"{texte}\nCaméra : {source}\n{time.strftime('%d/%m/%Y %H:%M:%S')}"
         if n:
             corps += f"\n(+{n} autre(s) pendant le délai)"
@@ -376,6 +404,10 @@ class Notifieur(threading.Thread):
                     envoyer_canal(canal, self.cfg, titre, texte, photo, prioritaire, extra)
                     self._erreurs.pop(canal, None)
                 except Exception as e:  # noqa: BLE001
+                    garde = isinstance(e, ErreurTemporaire) and self.reprise.ajouter(
+                        canal, {"titre": titre, "texte": texte, "photo": photo, "prioritaire": prioritaire,
+                                "extra": extra}, DUREES_REPRISE.get(canal, 24 * 3600))
                     if self._erreurs.get(canal) != str(e):  # même erreur : signalée une seule fois
                         self._erreurs[canal] = str(e)
-                        self.log(f"Notification {NOMS_CANAUX[canal]} non envoyée : {e}", "erreur")
+                        suite = " Elle partira dès que la connexion revient." if garde else ""
+                        self.log(f"Notification {NOMS_CANAUX[canal]} non envoyée : {e}.{suite}", "erreur")

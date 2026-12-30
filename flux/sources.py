@@ -5,6 +5,7 @@ import queue
 import re
 import shutil
 import smtplib
+import socket
 import ssl
 import threading
 import time
@@ -128,10 +129,35 @@ class Mailer(threading.Thread):
         self.file = queue.Queue()
         self.cfg = cfg
         self.log = log  # log(texte, niveau)
+        from .reprise import FileReprise
+        self.reprise = FileReprise("mails", self._refaire, log)
+        if self.reprise.en_attente():
+            self.reprise.start()
 
-    def envoyer(self, sujet, corps, pieces=None, au_succes=None, destinataire=None):
-        """destinataire : adresse précise (codes FluxLite) ; par défaut le destinataire des alertes."""
-        self.file.put((sujet, corps, pieces or [], au_succes, destinataire))
+    def _refaire(self, _voie, d):
+        from .reprise import ErreurDefinitive
+        if not self.cfg.get("mail.actif"):
+            raise ErreurDefinitive("mails désactivés")
+        try:
+            self._envoi(d["sujet"], d["corps"], d["pieces"])
+        except Exception as e:  # noqa: BLE001
+            if not self._temporaire(e):
+                raise ErreurDefinitive(str(e)) from None
+            raise
+
+    @staticmethod
+    def _temporaire(e):
+        """Coupure du réseau ou serveur occupé (à refaire), et non mot de passe ou adresse refusés."""
+        if isinstance(e, smtplib.SMTPResponseException):
+            return 400 <= e.smtp_code < 500
+        if isinstance(e, (smtplib.SMTPRecipientsRefused, smtplib.SMTPNotSupportedError, ssl.SSLCertVerificationError)):
+            return False
+        return isinstance(e, OSError)
+
+    def envoyer(self, sujet, corps, pieces=None, au_succes=None, destinataire=None, garder=False):
+        """destinataire : adresse précise (codes FluxLite) ; par défaut le destinataire des alertes.
+        garder : une alerte qui ne part pas (Internet coupé) est renvoyée plus tard."""
+        self.file.put((sujet, corps, pieces or [], au_succes, destinataire, garder))
 
     def pret(self):
         """Mails réglés (serveur SMTP) : FluxLite peut envoyer des codes."""
@@ -140,11 +166,14 @@ class Mailer(threading.Thread):
 
     def run(self):
         while True:
-            sujet, corps, pieces, au_succes, destinataire = self.file.get()
+            sujet, corps, pieces, au_succes, destinataire, garder = self.file.get()
             try:
                 self._envoi(sujet, corps, pieces, destinataire)
             except Exception as e:  # noqa: BLE001
-                self.log(f"Échec d'envoi du mail : {e}", "erreur")
+                garde = garder and self._temporaire(e) and self.reprise.ajouter(
+                    "mail", {"sujet": sujet, "corps": corps, "pieces": [list(p) for p in pieces]})
+                self.log(f"Échec d'envoi du mail : {e}"
+                         + (". L'alerte partira dès que la connexion revient." if garde else ""), "erreur")
                 continue
             if au_succes:
                 au_succes()
@@ -231,7 +260,43 @@ def dessiner(img, ann):
 # Lecture continue des sources en direct
 # ---------------------------------------------------------------------------
 SCHEMAS_DIRECTS = ("rtsp", "rtsps", "rtmp", "rtmps", "udp", "rtp", "srt")
-_VERROU_OUVERTURE = threading.Lock()  # les options FFmpeg passent par une variable d'environnement globale
+DELAI_OUVERTURE_MS = 10000  # une caméra muette est abandonnée après 10 s (30 s d'origine), puis réessayée
+
+
+class _OptionsPartagees:
+    """Les options FFmpeg d'OpenCV passent par une variable d'environnement commune à tout le programme. Les caméras
+    qui veulent les mêmes options s'ouvrent en même temps ; seules des options différentes attendent leur tour."""
+
+    NOM = "OPENCV_FFMPEG_CAPTURE_OPTIONS"
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._n, self._valeur, self._ancien = 0, None, None
+
+    def prendre(self, valeur):
+        with self._cond:
+            while self._n and self._valeur != valeur:
+                self._cond.wait()
+            if not self._n:
+                self._ancien, self._valeur = os.environ.get(self.NOM), valeur
+                self._poser(valeur)
+            self._n += 1
+
+    def rendre(self):
+        with self._cond:
+            self._n -= 1
+            if not self._n:
+                self._poser(self._ancien)
+                self._cond.notify_all()
+
+    def _poser(self, valeur):
+        if valeur:
+            os.environ[self.NOM] = valeur
+        else:
+            os.environ.pop(self.NOM, None)
+
+
+_OPTIONS_FFMPEG = _OptionsPartagees()
 
 
 def options_ffmpeg(cfg, schema):
@@ -242,6 +307,27 @@ def options_ffmpeg(cfg, schema):
     if cfg.get("systeme.faible_latence") and schema in SCHEMAS_DIRECTS:
         o += ["fflags;nobuffer", "flags;low_delay"]
     return "|".join(o)
+
+
+def camera_repond(src, connexion=4.0, reponse=8.0):
+    """Petite question à la caméra avant de l'ouvrir. OpenCV ouvre les caméras une par une : une caméra muette y
+    bloquerait toutes les autres jusqu'à 30 s. Ici, chaque caméra attend dans son propre fil."""
+    u = urlparse(src)
+    ports = {"rtsp": 554, "rtsps": 322, "http": 80, "https": 443}
+    if u.scheme.lower() not in ports or not u.hostname:
+        return True  # autre protocole (udp, srt…) : rien à demander
+    try:
+        with socket.create_connection((u.hostname, u.port or ports[u.scheme.lower()]), timeout=connexion) as s:
+            if u.scheme.lower() == "rtsp":
+                s.settimeout(reponse)
+                adresse = f"rtsp://{u.netloc.rsplit('@', 1)[-1]}{u.path}"  # jamais le mot de passe
+                s.sendall(f"OPTIONS {adresse} RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: Flux\r\n\r\n".encode("utf-8"))
+                s.recv(64)
+        return True
+    except ConnectionResetError:
+        return True  # elle a répondu, à sa façon : OpenCV tranchera
+    except (OSError, ValueError):
+        return False
 
 
 def ouvrir_capture(src, cfg):
@@ -263,25 +349,27 @@ def ouvrir_capture(src, cfg):
     if "://" not in src:
         return cv2.VideoCapture(src)
     schema = src.split("://", 1)[0].lower()
-    with _VERROU_OUVERTURE:
-        ancien = os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS")
-        opts = options_ffmpeg(cfg, schema)
-        if opts:
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = opts
-        else:
-            os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
-        try:
-            if cfg.get("systeme.decodage") == "auto":
-                from . import decodage
-                cap = decodage.ouvrir(src, lambda p: cv2.VideoCapture(src, cv2.CAP_FFMPEG, p))
-            else:
-                cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
-        finally:
-            if ancien is None:
-                os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
-            else:
-                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = ancien
+    # Caméra web (http) : certaines n'acceptent qu'une connexion, la question n'est posée qu'après un premier échec
+    if (schema in ("rtsp", "rtsps") or src in _MUETTES) and not camera_repond(src):
+        return cv2.VideoCapture()  # fermée : l'appelant réessaiera
+    cap = _ouvrir_reseau(src, cfg, schema)
+    (_MUETTES.discard if cap.isOpened() else _MUETTES.add)(src)
     return cap
+
+
+_MUETTES = set()  # adresses qui n'ont pas répondu au dernier essai
+
+
+def _ouvrir_reseau(src, cfg, schema):
+    delais = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, DELAI_OUVERTURE_MS] if schema in SCHEMAS_DIRECTS else []
+    _OPTIONS_FFMPEG.prendre(options_ffmpeg(cfg, schema) or "")
+    try:
+        if cfg.get("systeme.decodage") == "auto":
+            from . import decodage
+            return decodage.ouvrir(src, lambda p: cv2.VideoCapture(src, cv2.CAP_FFMPEG, delais + p))
+        return cv2.VideoCapture(src, cv2.CAP_FFMPEG, delais)
+    finally:
+        _OPTIONS_FFMPEG.rendre()
 
 
 class LectureContinue:
@@ -398,6 +486,9 @@ class LectureContinue:
             self.cap.release()
 
 
+DUREE_MORCEAU = 300  # secondes par fichier d'enregistrement manuel
+
+
 # ---------------------------------------------------------------------------
 # Fil de capture et d'analyse d'une caméra
 # ---------------------------------------------------------------------------
@@ -431,6 +522,12 @@ class Detecteur(threading.Thread):
         self._t_analyse = 0.0
         self._t_debut_analyse = 0.0
         self._echecs_analyse = 0
+        self.relecture = False       # Lecteur vidéo : rien n'est enregistré ni envoyé (voir Analyseur)
+        self._perdue_depuis = None   # caméra réseau sans image depuis cet instant
+        self._perte_signalee = False
+        self._essai_enreg = 0.0      # prochain essai d'enregistrement après un dossier inaccessible
+        self._t_enreg = 0.0
+        self._n_enreg = 0
         self.pipeline = Pipeline(nom, cfg, options, self._recevoir, base)
         from .clips import EnregistreurClips
         self.clips = EnregistreurClips(nom, cfg, self._clip_fini)
@@ -502,6 +599,13 @@ class Detecteur(threading.Thread):
         self._en_attente.append((texte, niveau, image, extra))
 
     def _publier(self, texte, niveau="info", image=None, ann=None, **extra):
+        if self.relecture:
+            # Vidéo revue dans le Lecteur : simple ligne dans « Événements en direct ». Ni photo, ni clip, ni base, ni
+            # alerte vers les téléphones, les mails, la centrale ou les plugins (fenetre._cycle).
+            self.evenements.put({"heure": datetime.now().strftime("%H:%M:%S"), "source": self.nom, "texte": texte,
+                                 "niveau": "info" if niveau in ("alerte", "action") else niveau, "chemin": None,
+                                 "jpeg": None, "personne_id": None, "relecture": True})
+            return
         chemin = octets = None
         if image is not None:  # confidentialité : têtes floutées avant tout enregistrement ou envoi
             from .confidentialite import proteger
@@ -514,14 +618,15 @@ class Detecteur(threading.Thread):
                 try:
                     dossier = self.cfg.dossier_sortie()
                     os.makedirs(dossier, exist_ok=True)
-                    chemin = os.path.join(dossier, datetime.now().strftime("alerte_%Y%m%d_%H%M%S_")
+                    chemin = os.path.join(dossier, datetime.now().strftime("alerte_%Y%m%d_%H%M%S_%f_")
                                           + slug(self.nom) + ".jpg")
                     with open(chemin, "wb") as f:
                         f.write(octets)
                 except OSError:
                     chemin = None
         try:
-            self._declencher_clip(niveau, texte, extra)
+            if extra.get("type_action") != "camera_perdue":  # aucune image à enregistrer
+                self._declencher_clip(niveau, texte, extra)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -536,7 +641,7 @@ class Detecteur(threading.Thread):
                              "niveau": niveau, "chemin": chemin, "jpeg": octets,
                              "personne_id": extra.get("personne_id"), "prioritaire": bool(extra.get("prioritaire")),
                              "type_action": extra.get("type_action"), "detail": extra.get("detail", texte),
-                             "ivs": extra.get("ivs"), "alarme": bool(extra.get("alarme"))})
+                             "ivs": extra.get("ivs"), "alarme": bool(extra.get("alarme")), "tele": extra.get("tele")})
 
 
     def _enregistrer_base(self, texte, niveau, image, extra):
@@ -594,15 +699,37 @@ class Detecteur(threading.Thread):
         return LectureContinue(cap, rappel=self._image_directe, remplacant=relais)
 
     def _gerer_enregistrement(self, image, fps_source):
-        if self.o.get("enregistrer") and image is not None and self.writer is None:
-            dossier = self.cfg.dossier_sortie()
-            os.makedirs(dossier, exist_ok=True)
-            nom = os.path.join(dossier, datetime.now().strftime("enreg_%Y%m%d_%H%M%S_") + slug(self.nom) + ".mp4")
-            h, w = image.shape[:2]
-            self.writer = cv2.VideoWriter(nom, cv2.VideoWriter_fourcc(*"mp4v"), fps_source or 20, (w, h))
-            self._publier(f"Enregistrement démarré : {os.path.basename(nom)}")
+        maintenant = time.monotonic()
+        if self.writer is not None and self.o.get("enregistrer") and maintenant - self._t_enreg >= DUREE_MORCEAU:
+            self.writer.release()  # un fichier toutes les 5 min : une coupure de courant ne perd que le dernier
+            self.writer = None
+        if self.o.get("enregistrer") and image is not None and self.writer is None and maintenant >= self._essai_enreg:
+            try:
+                dossier = self.cfg.dossier_sortie()
+                os.makedirs(dossier, exist_ok=True)
+                nom = os.path.join(dossier, datetime.now().strftime("enreg_%Y%m%d_%H%M%S_") + slug(self.nom) + ".mp4")
+                h, w = image.shape[:2]
+                self._fps_enreg = float(min(fps_source or 15, 15))
+                v = cv2.VideoWriter(nom, cv2.VideoWriter_fourcc(*"mp4v"), self._fps_enreg, (w, h))
+                if not v.isOpened():
+                    v.release()
+                    raise OSError(f"écriture impossible dans {dossier}")
+                self.writer, self._t_enreg, self._n_enreg = v, maintenant, 0
+                self._publier(f"Enregistrement démarré : {os.path.basename(nom)}")
+                self._echec_enreg = False
+            except (OSError, cv2.error) as e:
+                self._essai_enreg = maintenant + 30
+                if not getattr(self, "_echec_enreg", False):
+                    self._echec_enreg = True
+                    self._publier(f"Enregistrement impossible : {e}. La caméra continue, nouvel essai toutes les 30 s.",
+                                  "erreur")
         if self.o.get("enregistrer") and image is not None and self.writer is not None:
-            self.writer.write(image)
+            # L'analyse n'a pas la cadence de la caméra : l'image est répétée ou sautée pour que la vidéo dure
+            # vraiment le temps filmé.
+            du = int((maintenant - self._t_enreg) * self._fps_enreg) + 1
+            for _ in range(min(du - self._n_enreg, int(self._fps_enreg) * 5)):
+                self.writer.write(image)
+            self._n_enreg = max(self._n_enreg, du)
         if not self.o.get("enregistrer") and self.writer is not None:
             self.writer.release()
             self.writer = None
@@ -636,8 +763,9 @@ class Detecteur(threading.Thread):
         from .vision import zones_options
         zs = zones_options(self.o)
         if zs:  # seul le mouvement dans les zones compte
-            x1 = min(z["rect"][0] for z in zs); y1 = min(z["rect"][1] for z in zs)  # noqa: E702
-            x2 = max(z["rect"][2] for z in zs); y2 = max(z["rect"][3] for z in zs)  # noqa: E702
+            from .ivs import fleches_options
+            from .vision import rectangle_utile
+            x1, y1, x2, y2 = rectangle_utile(zs, fleches_options(self.o))
             frame = frame[int(y1 * h):max(int(y2 * h), int(y1 * h) + 2), int(x1 * w):max(int(x2 * w), int(x1 * w) + 2)]
         petite = cv2.resize(frame, (96, 72), interpolation=cv2.INTER_AREA)
         return cv2.GaussianBlur(cv2.cvtColor(petite, cv2.COLOR_BGR2GRAY), (5, 5), 0)
@@ -657,6 +785,35 @@ class Detecteur(threading.Thread):
         change = float((cv2.absdiff(petite, ref) > 18).mean())
         return change > 0.004  # plus de 0,4 % de l'image a changé
 
+    def recoit_image(self):
+        """La caméra donne-t-elle vraiment des images ? (barre d'état : une caméra en panne n'est pas « active »)"""
+        return self.is_alive() and not self.charge and self.derniere_image is not None
+
+    def _sans_image(self):
+        """À appeler tant que la caméra ne répond pas : prévient une fois, après le délai réglé."""
+        maintenant = time.monotonic()
+        if self._perdue_depuis is None:
+            self._perdue_depuis = maintenant
+        delai = int(self.cfg.get("alertes.camera_perdue") or 0)
+        if delai and not self._perte_signalee and maintenant - self._perdue_depuis >= delai:
+            self._perte_signalee = True
+            duree = int(maintenant - self._perdue_depuis)
+            self._publier(f"Caméra perdue : aucune image depuis {duree} s (débranchée, en panne ou réseau coupé)",
+                          "alerte", type_action="camera_perdue")
+
+    def _image_revenue(self):
+        if self._perte_signalee:
+            duree = int(time.monotonic() - (self._perdue_depuis or time.monotonic()))
+            texte = f"Caméra de nouveau en ligne après {duree // 60} min {duree % 60:02d} s"
+            self._publier(texte, "ok", type_action="camera_perdue",
+                          tele={"type": "camera_perdue", "sia": "UJ", "cid": "380", "retour": True})
+            if self.base is not None and self.cfg.get("base.actions"):
+                try:
+                    self.base.ajouter_action(self.nom, "info", texte)
+                except Exception:  # noqa: BLE001
+                    pass
+        self._perdue_depuis, self._perte_signalee = None, False
+
     def _attendre_camera(self, cap):
         """Réessaie d'ouvrir une caméra réseau (5 s, puis jusqu'à 30 s d'intervalle). None = arrêt demandé."""
         pause = 5
@@ -664,8 +821,11 @@ class Detecteur(threading.Thread):
             self.charge = True
             self.statut = "Caméra injoignable, nouvel essai…"
             cap.release()
-            if self.stop_event.wait(pause):
-                return None
+            fin = time.monotonic() + pause
+            while time.monotonic() < fin:
+                self._sans_image()
+                if self.stop_event.wait(min(1.0, max(0.01, fin - time.monotonic()))):
+                    return None
             pause = min(30, pause + 5)
             try:
                 cap = self._ouvrir()
@@ -745,6 +905,7 @@ class Detecteur(threading.Thread):
                     self._publier("Flux perdu, reconnexion…", "erreur")
                 self.statut = "Flux perdu, reconnexion…"
                 self.charge = True
+                self._sans_image()
                 cap.release()
                 self.stop_event.wait(5 if est_lien_web(src) else 2)  # un lien web est re-résolu : pas trop vite
                 try:
@@ -756,6 +917,8 @@ class Detecteur(threading.Thread):
                 perdu = False
                 self.charge = False
                 self._publier("Flux rétabli", "ok")
+            if self._perdue_depuis is not None:
+                self._image_revenue()
             self.statut = "En cours"
             n += 1
             self.resolution = (frame.shape[1], frame.shape[0])
@@ -853,6 +1016,7 @@ class Analyseur(threading.Thread):
         self.pret = False
         self._det = Detecteur(nom, "", options, cfg, base, file_evenements)  # réutilise publication et photos
         self._det.pipeline.nom = nom
+        self._det.relecture = True
 
     def soumettre(self, frame):
         with self._cond:
