@@ -110,7 +110,7 @@ CATEGORIES = [
     ("ivs", "IVS et alarme sonore"), ("alertes", "Alertes et mail"), ("notifications", "Notifications (téléphone)"),
     ("fluxlite", "FluxLite (application Android)"), ("clips", "Vidéos des passages"), ("stockage", "Espace disque"),
     ("lecteur", "Lecteur vidéo"), ("central", "Supervision centrale"),
-    ("onvif", "Caméras ONVIF"), ("maj", "Mises à jour"), ("systeme", "Système"), ("kiosque", "Mode kiosque (Linux)"),
+    ("onvif", "Caméras ONVIF"), ("maj", "Mises à jour"), ("ameliorer", "Améliorer Flux (facultatif)"), ("systeme", "Système"), ("kiosque", "Mode kiosque (Linux)"),
     ("developpeur", "Développeur"),
 ]
 CATEGORIES_CACHEES = {"developpeur"}  # visibles seulement en mode développeur
@@ -534,6 +534,11 @@ SCHEMA = [
     R("lecteur.analyse", "lecteur", "Analyser les vidéos", "bool", True,
       "Applique la détection pendant la lecture."),
     R("lecteur.volume", "lecteur", "Volume", "int", 80, "", None, 0, 100, 1, " %"),
+
+    # --- Améliorer Flux (facultatif) -------------------------------------------------------
+    R("ameliorer.statistiques", "ameliorer", "Envoyer des statistiques techniques", "bool", False,
+      "Une fois par semaine : vitesse d'analyse, pannes, type de processeur. Jamais d'image, de nom, d'adresse, "
+      "d'horaire de passage ni d'identifiant de ce PC. « Voir ce qui partirait » montre le contenu exact."),
 
     # --- ONVIF ----------------------------------------------------------------------------
     R("onvif.delai_recherche", "onvif", "Durée de la recherche", "float", 3.0, "", None, 1, 15, 0.5, " s"),

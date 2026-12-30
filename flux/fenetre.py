@@ -1211,6 +1211,8 @@ class FenetrePrincipale(QMainWindow):
             self.st_niveau.setText("Détection désactivée")
             self.st_niveau.setStyleSheet(f"color: {C['attention']}; font-weight: 600;")
         pages = self.page_cameras.pages
+        from .ameliorer import STATS
+        STATS.cycle(self.cfg, pages)
         actives = sum(1 for p in pages if p.recoit_image())
         pannes = [p.nom for p in pages if p.voulue_sans_image()]
         self.st_cameras.setText(f"{actives}/{len(pages)} caméra(s) active(s)"

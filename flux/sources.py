@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 import cv2
 import numpy as np
 
+from .ameliorer import SITE, STATS, famille_erreur
 from .vision import NOMS_VEHICULES, Pipeline, sans_accents
 
 EXTENSIONS_MEDIA = (".mp4", ".mkv", ".avi", ".mov", ".webm", ".m3u8", ".ts", ".flv", ".mjpg", ".mjpeg", ".m4v",
@@ -844,6 +845,7 @@ class Detecteur(threading.Thread):
             return nouvelle
         except Exception as e:  # noqa: BLE001
             self._echecs_analyse += 1
+            STATS.noter(f"erreur_analyse_{famille_erreur(e)}")
             if self._echecs_analyse in (1, 5) or self._echecs_analyse % 500 == 0:
                 from .vision import erreur_courte
                 self._publier(f"Erreur d'analyse : {erreur_courte(e)} (la caméra continue)", "erreur")
@@ -902,6 +904,7 @@ class Detecteur(threading.Thread):
                     break
                 if not perdu:
                     perdu = True
+                    STATS.noter("coupures_camera")
                     self._publier("Flux perdu, reconnexion…", "erreur")
                 self.statut = "Flux perdu, reconnexion…"
                 self.charge = True
@@ -943,6 +946,10 @@ class Detecteur(threading.Thread):
                 self._t_debut_analyse = time.time()
                 ann = self._analyser_sans_risque(frame)
                 self._vider_attente(frame, ann)
+                try:
+                    SITE.proposer(self.nom, frame, ann, self.cfg)  # rien sans site d'essai déclaré
+                except Exception:  # noqa: BLE001
+                    pass
                 self._t_analyse = time.time()
                 self.veille = False
                 if self._mouvement_actif():

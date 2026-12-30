@@ -18,6 +18,9 @@ Beta Version 0.17.2 beta (bêta fermée)
     la caméra continue.
   - Réglages : trois copies automatiques, reprises si le fichier est abîmé. Base abîmée : Flux s'ouvre quand même.
   - Fenêtres de confirmation en français (« Oui / Non »).
+* Nouveau, facultatif et désactivé : Réglages › Améliorer Flux
+  - Statistiques techniques hebdomadaires, sans image ni identifiant, avec leur contenu exact affiché.
+  - Site d'essai : images gardées sur le PC pour entraîner la détection, avec l'accord des personnes filmées.
 
 Beta Version 0.17.1 beta (bêta fermée)
 * Boost matériel : corrections

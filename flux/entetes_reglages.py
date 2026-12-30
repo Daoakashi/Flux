@@ -6,7 +6,7 @@ import os
 import threading
 import time
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QTextCharFormat, QTextCursor, QColor
 from PySide6.QtWidgets import (QComboBox, QDialog, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QTextEdit, QVBoxLayout, QWidget)
@@ -1106,3 +1106,177 @@ def entete_verrouillage(page):
     v.addLayout(h)
     afficher()
     return w
+
+
+def _carte(titre, texte):
+    from PySide6.QtWidgets import QFrame
+    cadre = QFrame()
+    cadre.setObjectName("carte")
+    v = QVBoxLayout(cadre)
+    v.setContentsMargins(14, 12, 14, 12)
+    v.setSpacing(8)
+    t = QLabel(titre)
+    t.setObjectName("titre_section")
+    v.addWidget(t)
+    lbl = etiquette(texte)
+    v.addWidget(lbl)
+    return cadre, v, lbl
+
+
+def entete_ameliorer(page):
+    """Deux aides facultatives : statistiques techniques (envoyées) et images d'un site d'essai (jamais envoyées)."""
+    from PySide6.QtWidgets import QFileDialog, QMessageBox, QPlainTextEdit
+    from .ameliorer import SITE, STATS
+    fen, cfg = page.fen, page.cfg
+    w = QWidget()
+    g = QVBoxLayout(w)
+    g.setContentsMargins(0, 0, 0, 0)
+    g.setSpacing(10)
+    g.addWidget(etiquette("Flux marche exactement pareil si vous n'activez rien ici. Vous pouvez changer d'avis à tout "
+                          "moment."))
+
+    c1, v1, _ = _carte("1. Statistiques techniques", "Des chiffres sur la vitesse et les pannes, pour savoir quoi "
+                                                     "corriger en premier. L'interrupteur est plus bas.")
+    h = Rangee()
+    voir = Bouton("Voir ce qui partirait", "discret")
+    h.addWidget(voir)
+    v1.addLayout(h)
+    g.addWidget(c1)
+
+    def montrer():
+        STATS.cfg = cfg
+        d = QDialog(page)
+        d.setWindowTitle("Contenu exact du rapport")
+        d.resize(560, 520)
+        v = QVBoxLayout(d)
+        v.addWidget(etiquette("Voici tout ce que contient le rapport hebdomadaire de ce PC, et rien d'autre. Comme pour "
+                              "toute connexion, le serveur voit l'adresse Internet pendant l'envoi ; elle n'est pas "
+                              "enregistrée avec le rapport."))
+        t = QPlainTextEdit(json.dumps(STATS.rapport(len(fen.page_cameras.pages)), ensure_ascii=False, indent=2))
+        t.setReadOnly(True)
+        v.addWidget(t, 1)
+        b = Bouton("Fermer", "primaire")
+        b.clicked.connect(d.accept)
+        v.addWidget(b)
+        d.exec()
+    voir.clicked.connect(lambda: montrer())
+
+    c2, v2, etat = _carte("2. Images d'un site d'essai", "")
+    h2 = Rangee()
+    marche = Bouton("Déclarer un site d'essai…", "discret")
+    export = Bouton("Exporter les images…", "discret")
+    vider = Bouton("Effacer les images", "danger")
+    for b in (marche, export, vider):
+        h2.addWidget(b)
+    v2.addLayout(h2)
+    g.addWidget(c2)
+
+    def rafraichir():
+        n = len(SITE.images(cfg))
+        d = SITE.etat()
+        if SITE.actif():
+            fin = time.strftime("%d/%m/%Y", time.localtime(d["fin"]))
+            texte = (f"Collecte en marche jusqu'au {fin} : {', '.join(d['cameras'])}. {n} image(s) sur ce PC. "
+                     f"Responsable : {d['responsable']}.")
+        else:
+            texte = ("Pour entraîner la détection sur un lieu où toutes les personnes filmées sont d'accord : un bureau ou "
+                     "un local, jamais un magasin ouvert. Les images restent sur ce PC, Flux ne sait pas les envoyer."
+                     + (f" {n} image(s) gardée(s)." if n else ""))
+        etat.setText(texte)
+        marche.setText("Arrêter la collecte" if SITE.actif() else "Déclarer un site d'essai…")
+        export.setEnabled(n > 0)
+        vider.setEnabled(n > 0)
+
+    def basculer():
+        if SITE.actif():
+            SITE.arreter()
+        else:
+            DialogueSiteEssai(page).exec()
+        rafraichir()
+
+    def exporter():
+        chemin, _ = QFileDialog.getSaveFileName(page, "Exporter les images", os.path.join(
+            cfg.dossier_sortie(), time.strftime("images_entrainement_%Y%m%d.zip")), "Archive (*.zip)")
+        if not chemin:
+            return
+        from .taches import en_arriere_plan
+        en_arriere_plan(lambda: SITE.exporter(cfg, chemin),
+                        lambda n: fen.toast(f"{n} image(s) exportée(s) : {os.path.basename(chemin)}", "ok"),
+                        lambda e: fen.toast(f"Export impossible : {e}", "erreur"))
+
+    def effacer():
+        if QMessageBox.question(page, "Effacer les images", "Effacer définitivement toutes les images de la collecte ?") \
+                == QMessageBox.StandardButton.Yes:
+            SITE.effacer(cfg)
+            rafraichir()
+    marche.clicked.connect(lambda: basculer())
+    export.clicked.connect(lambda: exporter())
+    vider.clicked.connect(lambda: effacer())
+    rafraichir()
+    return w
+
+
+class DialogueSiteEssai(QDialog):
+    """Engagements à cocher un par un, caméras choisies une par une, nom du responsable."""
+
+    def __init__(self, page):
+        from PySide6.QtWidgets import QCheckBox, QLineEdit
+        from .ameliorer import ENGAGEMENTS, SITE
+        super().__init__(page)
+        self.site = SITE
+        self.setWindowTitle("Déclarer un site d'essai")
+        self.setMinimumWidth(560)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(24, 22, 24, 20)
+        v.setSpacing(9)
+        t = QLabel("Déclarer un site d'essai")
+        t.setObjectName("grand")
+        v.addWidget(t)
+        v.addWidget(etiquette("Flux gardera une image quand la détection hésite (toutes les 20 s au plus) et une image "
+                              "témoin toutes les 10 minutes, pendant 30 jours. "
+                              "Un magasin ouvert au public ne convient pas : les clients ne peuvent pas donner leur accord."))
+        self.engagements = []
+        for texte in ENGAGEMENTS:
+            c = QCheckBox()
+            lbl = etiquette(texte)
+            h = QHBoxLayout()
+            h.addWidget(c, 0, Qt.AlignmentFlag.AlignTop)
+            h.addWidget(lbl, 1)
+            c.setAccessibleName(texte)
+            v.addLayout(h)
+            self.engagements.append((c, texte))
+        v.addWidget(etiquette("CAMÉRAS", "section"))
+        self.cameras = []
+        for nom in page.fen.page_cameras.noms_cameras():
+            c = QCheckBox(nom)
+            v.addWidget(c)
+            self.cameras.append(c)
+        if not self.cameras:
+            v.addWidget(etiquette("Ajoutez d'abord une caméra."))
+        self.flou = QCheckBox("Flouter les têtes sur les images gardées (conseillé si l'accord ne couvre pas les visages)")
+        self.flou.setChecked(True)
+        v.addWidget(self.flou)
+        self.nom = QLineEdit()
+        self.nom.setPlaceholderText("Nom de la personne responsable")
+        v.addWidget(self.nom)
+        self.erreur = etiquette("")
+        v.addWidget(self.erreur)
+        h = QHBoxLayout()
+        h.addStretch(1)
+        b0, b1 = Bouton("Annuler", "discret"), Bouton("Commencer la collecte", "primaire")
+        b0.clicked.connect(self.reject)
+        b1.clicked.connect(self._ok)
+        h.addWidget(b0)
+        h.addWidget(b1)
+        v.addLayout(h)
+
+    def _ok(self):
+        from .theme import C
+        try:
+            self.site.activer(self.nom.text(), [c.text() for c in self.cameras if c.isChecked()],
+                              [t for c, t in self.engagements if c.isChecked()], self.flou.isChecked())
+        except (ValueError, OSError) as e:
+            self.erreur.setText(str(e))
+            self.erreur.setStyleSheet(f"color: {C['danger']};")
+            return
+        self.accept()

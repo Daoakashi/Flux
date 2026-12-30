@@ -509,6 +509,9 @@ class PageReglages(QWidget):
         if cat == "kiosque":
             from .entetes_reglages import entete_kiosque
             return entete_kiosque(self)
+        if cat == "ameliorer":
+            from .entetes_reglages import entete_ameliorer
+            return entete_ameliorer(self)
         if cat == "maj":
             from .entetes_reglages import entete_maj
             return entete_maj(self)

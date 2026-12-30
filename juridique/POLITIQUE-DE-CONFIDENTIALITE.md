@@ -1,6 +1,6 @@
 # Politique de confidentialité de DMS Security
 
-*Version 1.1 du 28 décembre 2026.*
+*Version 1.2 du 30 décembre 2026.*
 
 Cette politique concerne les données que **DMS Security**, éditeur de Flux, traite lui-même.
 
@@ -34,7 +34,15 @@ Stockage : Cloudflare, base des comptes dans l'Union européenne.
 
 Le relais **ne peut pas lire** le contenu qu'il transporte : les images, les mots de passe et les alertes sont chiffrés de bout en bout entre l'application et le PC Flux.
 
-Les programmes n'envoient **aucune** statistique d'utilisation, aucune image et aucune donnée de caméra à DMS Security ni à un service d'intelligence artificielle.
+Les programmes n'envoient **aucune** image et aucune donnée de caméra à DMS Security ni à un service d'intelligence artificielle. Ils n'envoient aucune statistique, sauf si vous l'activez : voir ci-dessous.
+
+## Améliorer Flux (facultatif)
+
+Deux options existent dans Réglages › Améliorer Flux. Elles sont **désactivées d'origine**, indépendantes l'une de l'autre, et Flux fonctionne exactement pareil sans elles.
+
+**Statistiques techniques.** Si vous l'activez, un rapport part une fois par semaine : version de Flux, système et processeur, tranche du nombre de caméras et de leur résolution, réglages de vitesse, vitesse moyenne d'analyse, nombre de coupures et familles d'erreurs. Il ne contient ni image, ni nom, ni adresse, ni horaire ou nombre de passages, ni identifiant du PC. Le bouton « Voir ce qui partirait » en montre le contenu exact. L'adresse IP sert à acheminer l'envoi et à limiter les abus pendant une heure au plus ; elle n'est pas enregistrée avec le rapport. Conservation : 24 mois. Base légale : votre accord, que vous pouvez retirer à tout moment en désactivant l'option.
+
+**Images d'un site d'essai.** Cette option garde des images **sur votre PC** pour entraîner la détection. Flux n'a aucune fonction pour les envoyer. Elle est réservée à un lieu non ouvert au public, dont toutes les personnes filmées ont donné leur accord. Les images s'effacent après 30 jours. Si vous nous remettez vous-même une archive d'images, un accord écrit séparé en fixe l'usage, la durée et l'effacement.
 
 ## Destinataires et transferts
 
