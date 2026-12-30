@@ -53,6 +53,13 @@ def iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
+def erreur_courte(e, longueur=200):
+    """Message d'erreur sans les chemins internes d'OpenVINO, qui cachaient la vraie cause dans le journal."""
+    brut = " ".join(str(e).split())
+    net = re.sub(r"Exception from \S+?:\d+:|Check '.*?' failed at \S+?:\d+:", " ", brut)
+    return (" ".join(net.split()) or brut or e.__class__.__name__)[:longueur]
+
+
 def nms(boites, scores, seuil):
     """Suppression des doublons sans dépendre de torch (utilisée pour fusionner passes et tuiles)."""
     if not boites:
@@ -270,6 +277,27 @@ def moteur_effectif(cfg, appareil_):
     if module_present("openvino") and platform.machine().lower() in ("amd64", "x86_64", "aarch64", "arm64"):
         return "openvino"
     return "pytorch"
+
+
+_NOMS_OPENVINO = {}
+
+
+def appareil_openvino(genre):
+    """Nom à donner à Ultralytics pour que le calcul aille VRAIMENT sur la puce voulue ("cpu" ou "gpu"). Beaucoup de
+    versions 8.4 comprennent « cpu » comme « au choix d'OpenVINO » et partent sur la puce graphique Intel ; les plus
+    récentes disent « xpu » au lieu de « intel:gpu »."""
+    if not _NOMS_OPENVINO:
+        recent = False
+        try:
+            import ultralytics
+            f = os.path.join(os.path.dirname(ultralytics.__file__), "nn", "backends", "openvino.py")
+            if os.path.isfile(f):
+                with open(f, encoding="utf-8") as fichier:
+                    recent = '"XPU"' in fichier.read()
+        except Exception:  # noqa: BLE001
+            pass
+        _NOMS_OPENVINO.update({"cpu": "cpu", "gpu": "xpu"} if recent else {"cpu": "intel:cpu", "gpu": "intel:gpu"})
+    return _NOMS_OPENVINO[genre]
 
 
 def chemin_optimise(chemin, moteur, taille):
@@ -773,6 +801,8 @@ class Pipeline:
         self.amelioration_fine = False
         self.moteur = "pytorch"
         self.boost = None  # moteur « Boost matériel » (flux/boost.py), None = moteur habituel
+        self._boost_attendu = None  # boost en préparation : l'analyse tourne sur le moteur habituel en attendant
+        self._gpu_refusee = False  # la puce graphique Intel a échoué : processeur jusqu'au prochain chargement
         self._faibles = []
         self._zs = []
         self._fl = []
@@ -808,7 +838,8 @@ class Pipeline:
         if not modele_valide(chemin_modele(fichier)) and MODELE_OFFICIEL.match(os.path.basename(fichier)):
             self.emettre(f"Téléchargement du modèle {os.path.basename(fichier)}… (une seule fois)", "info")
         paliers = set()
-        self.boost = None
+        self.boost = self._boost_attendu = None
+        self._gpu_refusee = False
 
         def progression(f):
             palier = int(f * 4)  # 25 %, 50 %, 75 %
@@ -828,19 +859,30 @@ class Pipeline:
             self.emettre(f"Impossible de charger le modèle {fichier} : {texte}", "erreur")
             return False
         if self.cfg.get("detection.boost") and self.appareil == "cpu":
-            try:
-                from . import boost
-                self.boost = boost.obtenir(assurer_modele(fichier), self.taille, self.emettre)
-                self.emettre(f"Niveau {self.libelle_niveau} prêt ({time.time() - t0:.0f} s) · boost matériel : "
-                             f"{self.boost.resume()}", "info")
+            # jamais d'attente ici : la caméra démarre avec le moteur habituel, le boost prend le relais quand il est prêt
+            from . import boost
+            self._boost_attendu = boost.demander(assurer_modele(fichier), self.taille, self.emettre)
+            self._prendre_boost()
+            if self.boost is not None:
                 return True
-            except Exception as e:  # noqa: BLE001  — le moteur habituel est déjà chargé
-                self.emettre(f"Boost matériel indisponible pour ce modèle ({str(e)[:140]}) : moteur habituel.", "info")
         calcul = "carte graphique" if self.appareil.startswith("cuda") else (
-            "puce graphique Intel" if self._appareil_inference() == "intel:gpu" else "processeur")
+            "puce graphique Intel" if self._sur_puce_intel() else "processeur")
         self.emettre(f"Niveau {self.libelle_niveau} prêt ({time.time() - t0:.0f} s) · calcul sur {calcul} "
-                     f"({NOMS_MOTEURS.get(self.moteur, self.moteur)})", "info")
+                     f"({NOMS_MOTEURS.get(self.moteur, self.moteur)})"
+                     + (" · boost en préparation, la caméra marche déjà" if self._boost_attendu else ""), "info")
         return True
+
+    def _prendre_boost(self):
+        """Passe au boost dès qu'il est prêt (vérifié avant chaque analyse, sans attendre)."""
+        d = self._boost_attendu
+        if d is None or not d.pret.is_set():
+            return
+        self._boost_attendu = None
+        if d.moteur is not None:
+            self.boost = d.moteur
+            self.emettre(f"Boost matériel actif : {self.boost.resume()}", "info")
+        else:
+            self.emettre(f"Boost matériel indisponible ({erreur_courte(d.erreur)}) : moteur habituel.", "info")
 
     # --- outils -----------------------------------------------------------------------
     @staticmethod
@@ -872,9 +914,13 @@ class Pipeline:
         r = (int(x1 * W), int(y1 * H), int(x2 * W), int(y2 * H))
         return r if r[2] - r[0] >= 64 and r[3] - r[1] >= 64 else None
 
+    def _sur_puce_intel(self):
+        return (self.moteur == "openvino" and not self._gpu_refusee
+                and self.cfg.get("detection.appareil") == "intel_gpu")
+
     def _appareil_inference(self):
-        if self.moteur == "openvino" and self.cfg.get("detection.appareil") == "intel_gpu":
-            return "intel:gpu"
+        if self.moteur == "openvino":
+            return appareil_openvino("gpu" if self._sur_puce_intel() else "cpu")
         return self.appareil
 
     def _confiance_modele(self):
@@ -884,12 +930,13 @@ class Pipeline:
 
     def _predire(self, images, classes, conf=None):
         conf = self.cfg.get("detection.confiance") if conf is None else conf
+        self._prendre_boost()
         if self.boost is not None:
             try:
                 return self.boost.predire(images, conf, self.cfg.get("detection.iou"), classes)
             except Exception as e:  # noqa: BLE001  — toutes les puces en panne : moteur habituel
                 self.boost = None
-                self.emettre(f"Boost matériel arrêté ({str(e)[:120]}) : l'analyse continue avec le moteur habituel.",
+                self.emettre(f"Boost matériel arrêté ({erreur_courte(e)}) : l'analyse continue avec le moteur habituel.",
                              "erreur")
         demi = self.moteur == "pytorch" and self.appareil.startswith("cuda") and self.cfg.get("detection.demi_precision")
         options = dict(conf=conf, iou=self.cfg.get("detection.iou"), classes=classes,
@@ -898,7 +945,16 @@ class Pipeline:
             if self.moteur == "pytorch":
                 return self.modele(images, **options)
             # modèles convertis : une image à la fois (taille fixe, lot de 1)
-            return [self.modele(im, **options)[0] for im in images]
+            try:
+                return [self.modele(im, **options)[0] for im in images]
+            except Exception as e:  # noqa: BLE001
+                if not self._sur_puce_intel():
+                    raise
+                self._gpu_refusee = True
+                self.emettre(f"La puce graphique Intel a refusé l'analyse ({erreur_courte(e)}) : calcul sur le "
+                             f"processeur.", "erreur")
+                options["device"] = self._appareil_inference()
+                return [self.modele(im, **options)[0] for im in images]
 
     def _detecter(self, img, classes):
         """Détection sur l'image entière (ou sur le recadrage des zones), plus des tuiles 2×2 au niveau Maximum."""

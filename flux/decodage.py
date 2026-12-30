@@ -14,6 +14,7 @@ import numpy as np
 
 _ETAT = {"methode": None, "echecs": set()}  # méthodes déjà ratées sur ce PC : plus réessayées jusqu'au redémarrage
 _LOCK = threading.Lock()
+_VERROU_ESSAI = threading.Lock()
 
 
 def _ffmpegs():
@@ -101,45 +102,56 @@ def _lire_avec_delai(cap, delai=15.0):
     return r[0]
 
 
-def ouvrir(src, normal, options="", schema=""):
-    """Ouvre `src` avec la puce graphique. `normal` : fonction(parametres) -> cv2.VideoCapture, avec les options réseau
-    de Flux. Renvoie (lecteur, méthode) ; méthode = "" si c'est le processeur qui décode."""
-    if "opencv" not in _ETAT["echecs"]:
-        cap = normal([cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY])
-        if cap.isOpened() and int(cap.get(cv2.CAP_PROP_HW_ACCELERATION)) > 0:
-            _ETAT["methode"] = "puce graphique"
-            return cap, _ETAT["methode"]
-        if cap.isOpened():  # caméra joignable, mais OpenCV décode par le processeur
-            _ETAT["echecs"].add("opencv")
-        else:
-            cap.release()
-            return normal([]), ""
-    else:
-        cap = normal([])
-        if not cap.isOpened():
-            return cap, ""
+def ouvrir(src, normal):
+    """Ouvre `src` avec OpenCV, décodé par la puce graphique quand OpenCV sait le faire (Windows), sinon par le
+    processeur. `normal` : fonction(parametres) -> cv2.VideoCapture. Ne fait rien de plus long qu'une ouverture simple."""
+    if "opencv" in _ETAT["echecs"]:
+        return normal([])
+    cap = normal([cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY])
+    if not cap.isOpened():
+        cap.release()
+        return normal([])
+    if int(cap.get(cv2.CAP_PROP_HW_ACCELERATION)) > 0:
+        _ETAT["methode"] = "puce graphique"
+    else:  # caméra joignable, mais OpenCV décode par le processeur
+        _ETAT["echecs"].add("opencv")
+    return cap
+
+
+def rater(cle):
+    with _LOCK:
+        _ETAT["echecs"].add(cle)
+
+
+def remplacant(src, cap, options="", schema=""):
+    """Fonction à lancer en arrière-plan pendant que `cap` affiche déjà la caméra : elle essaie ffmpeg sur la puce
+    graphique et renvoie un lecteur qui a rendu une vraie image, ou None. None tout de suite s'il n'y a rien à essayer."""
+    if not isinstance(cap, cv2.VideoCapture) or not cap.isOpened() or "opencv" not in _ETAT["echecs"]:
+        return None
+    essais = [(nom, exe, materiel) for nom, materiel in _materiels() for exe in _ffmpegs()
+              if (nom, exe) not in _ETAT["echecs"]]
     w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = cap.get(cv2.CAP_PROP_FPS)
-    if w < 2 or h < 2 or w % 2 or h % 2:
-        return cap, ""
+    if not essais or w < 2 or h < 2 or w % 2 or h % 2:
+        return None
     entree = []
     if schema in ("rtsp", "rtsps") and "rtsp_transport;tcp" in options:
         entree += ["-rtsp_transport", "tcp"]
     if "nobuffer" in options:
         entree += ["-fflags", "nobuffer", "-flags", "low_delay"]
-    for nom, materiel in _materiels():
-        for exe in _ffmpegs():
-            cle = (nom, exe)
-            if cle in _ETAT["echecs"]:
-                continue
-            lecteur = LecteurFFmpeg(exe, src, w, h, fps, entree, materiel)
-            ok, _ = _lire_avec_delai(lecteur)
-            if ok:
-                cap.release()
-                _ETAT["methode"] = nom
-                return lecteur, nom
-            lecteur.release()
-            with _LOCK:
-                _ETAT["echecs"].add(cle)
-    return cap, ""
 
+    def essayer():
+        for nom, exe, materiel in essais:
+            with _VERROU_ESSAI:  # une caméra à la fois : ce qui rate pour l'une n'est pas refait par les autres
+                if (nom, exe) in _ETAT["echecs"]:
+                    continue
+                lecteur = LecteurFFmpeg(exe, src, w, h, fps, entree, materiel)
+                lecteur.cle = (nom, exe)
+                ok, _ = _lire_avec_delai(lecteur, 10.0)
+                if ok:
+                    _ETAT["methode"] = nom
+                    return lecteur
+                lecteur.release()
+                rater((nom, exe))
+        return None
+    return essayer

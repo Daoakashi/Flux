@@ -273,7 +273,7 @@ def ouvrir_capture(src, cfg):
         try:
             if cfg.get("systeme.decodage") == "auto":
                 from . import decodage
-                cap, _ = decodage.ouvrir(src, lambda p: cv2.VideoCapture(src, cv2.CAP_FFMPEG, p), opts, schema)
+                cap = decodage.ouvrir(src, lambda p: cv2.VideoCapture(src, cv2.CAP_FFMPEG, p))
             else:
                 cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
         finally:
@@ -290,8 +290,10 @@ class LectureContinue:
     Sans cela, quand l'analyse est plus lente que la caméra, les images s'empilent dans la mémoire tampon
     et l'affichage prend de plus en plus de retard sur le direct (RTSP, YouTube en direct, webcam)."""
 
-    def __init__(self, cap, delai_coupure=12.0, rappel=None):
+    def __init__(self, cap, delai_coupure=12.0, rappel=None, remplacant=None):
         self.cap = cap
+        self._remplacant = None  # lecteur par la puce graphique, prêt à prendre le relais
+        self._t_relais = 0.0
         self.delai_coupure = delai_coupure
         self.rappel = rappel  # rappel(image, heure) à chaque image reçue : affichage immédiat, sans attendre l'analyse
         self.heure = 0.0
@@ -303,10 +305,37 @@ class LectureContinue:
         self.fin = False
         self._fil = threading.Thread(target=self._boucle, daemon=True, name="flux-lecture")
         self._fil.start()
+        if remplacant is not None:
+            threading.Thread(target=self._chercher_relais, args=(remplacant,), daemon=True,
+                             name="flux-decodage").start()
+
+    def _chercher_relais(self, remplacant):
+        try:
+            lecteur = remplacant()
+        except Exception:  # noqa: BLE001  — le processeur continue de décoder
+            return
+        if lecteur is None:
+            return
+        with self._cond:
+            if not self.fin:
+                self._remplacant = lecteur
+                return
+        lecteur.release()  # caméra arrêtée entre-temps
+
+    def _prendre_relais(self):
+        with self._cond:
+            nouveau, self._remplacant = self._remplacant, None
+            if nouveau is None:
+                return
+            ancien, self.cap = self.cap, nouveau
+            self._t_relais = time.time()
+        ancien.release()
 
     def _boucle(self):
         echecs = 0
         while not self.fin:
+            if self._remplacant is not None:
+                self._prendre_relais()
             ok, image = self.cap.read()
             if ok and self.rappel is not None:
                 try:
@@ -323,6 +352,9 @@ class LectureContinue:
                     self._n += 1
                 else:
                     echecs += 1
+                    if echecs == 25 and self._t_relais and time.time() - self._t_relais < 60:
+                        from . import decodage  # la puce graphique a lâché aussitôt : processeur à la reconnexion
+                        decodage.rater(self.cap.cle)
                     if echecs >= 25:  # flux coupé
                         self.fin = True
                 self._cond.notify_all()
@@ -349,7 +381,11 @@ class LectureContinue:
         return self.cap.get(propriete)
 
     def release(self):
-        self.fin = True
+        with self._cond:
+            self.fin = True
+            reserve, self._remplacant = self._remplacant, None
+        if reserve is not None:
+            reserve.release()
         if not isinstance(self.cap, cv2.VideoCapture):  # décodage par ffmpeg : l'arrêter débloque la lecture
             self.cap.release()
             self._fil.join(timeout=3)
@@ -548,7 +584,14 @@ class Detecteur(threading.Thread):
         self.est_direct = direct
         # Sources en direct : lecture continue, chaque image est affichée dès sa réception ; l'analyse prend
         # la plus récente quand elle est libre. Vidéos : lecture image par image au rythme de la vidéo.
-        return LectureContinue(cap, rappel=self._image_directe) if (direct and cap.isOpened()) else cap
+        if not (direct and cap.isOpened()):
+            return cap
+        relais = None
+        if self.cfg.get("systeme.decodage") == "auto" and "://" in src:
+            from . import decodage
+            schema = src.split("://", 1)[0].lower()
+            relais = decodage.remplacant(src, cap, options_ffmpeg(self.cfg, schema) or "", schema)
+        return LectureContinue(cap, rappel=self._image_directe, remplacant=relais)
 
     def _gerer_enregistrement(self, image, fps_source):
         if self.o.get("enregistrer") and image is not None and self.writer is None:
@@ -642,7 +685,8 @@ class Detecteur(threading.Thread):
         except Exception as e:  # noqa: BLE001
             self._echecs_analyse += 1
             if self._echecs_analyse in (1, 5) or self._echecs_analyse % 500 == 0:
-                self._publier(f"Erreur d'analyse : {str(e)[:160]} (la caméra continue)", "erreur")
+                from .vision import erreur_courte
+                self._publier(f"Erreur d'analyse : {erreur_courte(e)} (la caméra continue)", "erreur")
             if self._echecs_analyse % 50 == 5:
                 try:
                     self.pipeline.preparer()

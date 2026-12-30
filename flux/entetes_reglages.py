@@ -3,8 +3,10 @@
 
 import json
 import os
+import threading
+import time
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont, QTextCharFormat, QTextCursor, QColor
 from PySide6.QtWidgets import (QComboBox, QDialog, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QMessageBox, QPlainTextEdit, QTextEdit, QVBoxLayout, QWidget)
@@ -471,6 +473,12 @@ def entete_boost(page):
     ligne = Rangee()
     test = Bouton("Tester ce PC", "primaire")
     ligne.addWidget(test)
+    stop = Bouton("Arrêter", "discret")
+    stop.hide()
+    ligne.addWidget(stop)
+    suivi = {"etape": "", "debut": 0.0, "arret": None}
+    horloge = QTimer(cadre)
+    horloge.setInterval(250)
     active = Bouton("Activer le boost", "discret")
     active.hide()
     ligne.addWidget(active)
@@ -485,19 +493,31 @@ def entete_boost(page):
         from .vision import assurer_modele, info_appareil
         fichier, taille, _, libelle = niveau_effectif(cfg.get("detection.niveau"), cfg)
         info = info_appareil()
-        return libelle, info, boost.tester(assurer_modele(fichier), taille, forcer=True)
+        lignes = boost.tester(assurer_modele(fichier), taille, progres=lambda t: suivi.update(etape=t), forcer=True,
+                              arret=suivi["arret"])
+        boost.oublier()
+        return libelle, info, lignes
+
+    def avancer():
+        texte.setText(f"Mesure en cours : {suivi['etape']}… ({time.time() - suivi['debut']:.0f} s)\n"
+                      "Une puce trop lente à répondre est écartée toute seule après une minute environ.")
+
+    def terminer():
+        horloge.stop()
+        stop.hide()
+        test.setEnabled(True)
 
     def fini(r):
         libelle, info, lignes = r
         try:
-            test.setEnabled(True)
+            terminer()
             test.setText("Tester à nouveau")
             retenues = [(x["puce"]["id"], x["precision"]) for x in boost.retenir(lignes)]
             t = [f"Niveau {libelle} :"]
             for x in lignes:
                 nom = boost.court(x["puce"]["nom"])
                 if x.get("erreur"):
-                    t.append(f"  {nom} : non utilisable ({x['erreur'][:90]})")
+                    t.append(f"  {nom} : non utilisable ({x['erreur'][:160]})")
                 else:
                     t.append(f"  {nom} · {x['precision']} : {x['ms']:g} ms par image, {x['ips']:g} images/s"
                              + (" — retenu" if (x["puce"]["id"], x["precision"]) in retenues else ""))
@@ -517,14 +537,20 @@ def entete_boost(page):
 
     def rate(message):
         try:
-            test.setEnabled(True)
-            texte.setText(f"Test impossible : {message}")
+            terminer()
+            amd.setEnabled(True)
+            texte.setText("Mesure arrêtée." if suivi["arret"] is not None and suivi["arret"].is_set()
+                          else f"Test impossible : {message}")
         except RuntimeError:
             pass
 
     def lancer():
         test.setEnabled(False)
-        texte.setText("Mesure en cours…")
+        suivi.update(etape="préparation du modèle", debut=time.time(), arret=threading.Event())
+        stop.setEnabled(True)
+        stop.show()
+        avancer()
+        horloge.start()
         t = Tache(mesurer)
         t.fini.connect(fini)
         t.echec.connect(rate)
@@ -553,6 +579,12 @@ def entete_boost(page):
         t.echec.connect(rate)
         t.lancer()
 
+    def arreter():
+        stop.setEnabled(False)
+        suivi["arret"].set()
+
+    horloge.timeout.connect(avancer)
+    stop.clicked.connect(lambda: arreter())
     test.clicked.connect(lambda: lancer())
     active.clicked.connect(lambda: activer())
     amd.clicked.connect(lambda: installer_amd())

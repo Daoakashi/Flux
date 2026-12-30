@@ -1,3 +1,14 @@
+Beta Version 0.17.1 beta (bêta fermée)
+* Boost matériel : corrections
+  - Les caméras s'affichent tout de suite : la mesure et le chargement du boost se font en arrière-plan, puis le boost
+    prend le relais. Un décodage par la puce graphique qui ne répond pas ne bloque plus les caméras.
+  - Réglage « processeur » respecté : selon la version des modules, le calcul partait quand même sur la puce graphique
+    Intel et donnait une erreur d'analyse.
+  - Puce graphique Intel en panne : la caméra passe seule sur le processeur au lieu de rester sans analyse.
+  - « Tester ce PC » : étape et durée affichées, bouton « Arrêter ». Une puce trop lente est écartée (40 à 90 s au
+    plus par puce), et un pilote qui plante n'arrête plus Flux.
+  - Journal : la vraie cause des erreurs OpenVINO est affichée.
+
 Beta Version 0.17.0 beta (bêta fermée)
 Les nouvelles fonctions sont désactivées par défaut : sans rien toucher, la détection se comporte comme avant.
 + Vidéos des passages : durée au choix (Réglages › Vidéos des passages)

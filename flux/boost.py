@@ -15,7 +15,9 @@ import json
 import os
 import platform
 import queue
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -23,16 +25,21 @@ import cv2
 import numpy as np
 
 from .config import DOSSIER_MODELES, RACINE
+from .vision import erreur_courte
 
 DOSSIER_INT8 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "modeles_int8")
 DOSSIER_AMD = os.path.join(RACINE, "modeles", "acceleration_amd")
 FICHIER_MESURES = os.path.join(DOSSIER_MODELES, "boost.json")
-FORMAT_MESURES = 1
+FORMAT_MESURES = 2
 REPOS_PANNE = 300.0  # secondes avant de redonner sa chance à une puce en panne
 MODELES_INT8 = ("yolo26n", "yolo26s")
 
+DELAIS_MESURE = {"cpu": 40.0, "gpu": 60.0, "npu": 90.0}  # au-delà, la puce est écartée (préparation comprise)
+DELAI_IMAGE = 10.0  # une puce qui ne rend pas une image dans ce délai est considérée en panne
+
 _LOCK = threading.Lock()
-_MOTEURS = {}
+_VERROU_TEST = threading.Lock()  # une seule mesure à la fois : deux en même temps se fausseraient
+_DEMANDES = {}
 
 
 # ---------------------------------------------------------------------------
@@ -197,7 +204,7 @@ class Voie:
         ppp.input().preprocess().convert_element_type(ov.Type.f32).convert_color(ColorFormat.RGB).scale(255.0)
         options = {"PERFORMANCE_HINT": "THROUGHPUT" if debit else "LATENCY"}
         if self.genre != "cpu":  # la compilation pour une puce graphique ou un NPU est longue : gardée sur le disque
-            options["CACHE_DIR"] = os.path.join(DOSSIER_MODELES, "cache_boost")
+            options["CACHE_DIR"] = dossier_cache(self.puce["id"], self.precision)
         compile_ = coeur.compile_model(ppp.build(), self.puce["id"], options)
         try:
             n = int(compile_.get_property("OPTIMAL_NUMBER_OF_INFER_REQUESTS"))
@@ -228,18 +235,26 @@ class Voie:
 
     def calculer(self, carre):
         """Une image déjà cadrée (taille × taille, BGR 8 bits) -> sortie brute (copiée)."""
-        outil = self._libres.get()
+        try:
+            outil = self._libres.get(timeout=DELAI_IMAGE)
+        except queue.Empty:
+            raise TimeoutError("puce bloquée") from None
+        bloque = False
         try:
             t = time.perf_counter()
             if self.puce["moteur"] == "openvino":
-                outil.infer([np.ascontiguousarray(carre)[None]])
+                outil.start_async([np.ascontiguousarray(carre)[None]])
+                if not outil.wait_for(int(DELAI_IMAGE * 1000)):
+                    bloque = True  # cette place n'est plus réutilisée
+                    raise TimeoutError(f"aucune réponse en {DELAI_IMAGE:.0f} s")
                 sortie = outil.get_output_tensor(0).data.copy()
             else:
                 x = cv2.dnn.blobFromImage(carre, 1 / 255.0, swapRB=True)
                 sortie = outil.run(None, {self._entree: x})[0]
             ms = (time.perf_counter() - t) * 1000
         finally:
-            self._libres.put(outil)
+            if not bloque:
+                self._libres.put(outil)
         self.ms = 0.9 * self.ms + 0.1 * ms if self.ms else ms
         self.faites += 1
         return sortie
@@ -248,7 +263,7 @@ class Voie:
         """Quand cette voie rendrait-elle une image de plus ? (ms)"""
         return (self.ms or 1.0) * (1 + self.en_cours // self.places)
 
-    def mesurer(self, duree=1.5):
+    def mesurer(self, duree=0.8):
         """(ms pour une image seule, images par seconde quand toutes les places travaillent)."""
         carre = np.random.randint(0, 255, (self.taille, self.taille, 3), np.uint8)
         for _ in range(3):  # premières images toujours lentes
@@ -316,9 +331,9 @@ class MoteurBoost:
                 exclues.append(v)
                 nouvelle = v.panne_jusqua <= time.time()
                 v.pannes += 1
-                v.panne_jusqua = time.time() + REPOS_PANNE
+                v.panne_jusqua = time.time() + REPOS_PANNE * min(v.pannes, 12)
                 if nouvelle and self.emettre:
-                    self.emettre(f"{v.nom} ne répond plus ({str(e)[:100]}) : l'analyse continue sur une autre puce.",
+                    self.emettre(f"{v.nom} ne répond plus ({erreur_courte(e)}) : l'analyse continue sur une autre puce.",
                                  "erreur")
                 continue
             finally:
@@ -397,8 +412,72 @@ def _garder_mesures(cle, lignes):
         pass
 
 
-def tester(chemin_pt, taille, progres=None, emettre=None, forcer=False):
+def dossier_cache(puce_id, precision):
+    return os.path.join(DOSSIER_MODELES, "cache_boost", f"{puce_id}_{precision}".replace(".", "_"))
+
+
+def _mesurer_a_part(puce, fichier, precision, taille, arret=None):
+    """Mesure dans un programme séparé : une puce trop lente est arrêtée net, et un pilote qui plante n'emporte pas
+    Flux. Renvoie {ms, ips, places}."""
+    delai = DELAIS_MESURE.get(puce["genre"], 60.0)
+    with tempfile.TemporaryDirectory(prefix="flux_boost_", ignore_cleanup_errors=True) as d:
+        sortie = os.path.join(d, "r.json")
+        demande = json.dumps({"puce": puce, "fichier": fichier, "precision": precision, "taille": int(taille),
+                              "sortie": sortie, "modeles": DOSSIER_MODELES})
+        p = subprocess.Popen([sys.executable, "-m", "flux.boost", demande], cwd=RACINE, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+        fin = time.time() + delai
+        while p.poll() is None:
+            stop = arret is not None and arret.is_set()
+            if stop or time.time() > fin:
+                p.kill()
+                p.wait()
+                if puce["genre"] != "cpu":  # préparation interrompue : ne pas garder un fichier à moitié écrit
+                    import shutil
+                    shutil.rmtree(dossier_cache(puce["id"], precision), ignore_errors=True)
+                if stop:
+                    raise InterruptedError("mesure arrêtée")
+                raise TimeoutError(f"trop lente à préparer (plus de {delai:.0f} s)")
+            time.sleep(0.05)
+        try:
+            with open(sortie, encoding="utf-8") as f:
+                r = json.load(f)
+        except (OSError, ValueError):
+            raise RuntimeError(f"le pilote de cette puce a planté (code {p.returncode})") from None
+    if r.get("erreur"):
+        raise RuntimeError(r["erreur"])
+    return r
+
+
+def _programme_mesure(demande):
+    """Partie exécutée dans le programme séparé (python -m flux.boost)."""
+    global DOSSIER_MODELES
+    d = json.loads(demande)
+    DOSSIER_MODELES = d["modeles"]
+    try:
+        if d["puce"]["moteur"] == "onnx":
+            activer_extension_amd()
+        v = Voie(d["puce"], d["fichier"], d["precision"], d["taille"])
+        ms, ips = v.mesurer()
+        r = {"ms": round(ms, 1), "ips": round(ips, 1), "places": v.places}
+    except Exception as e:  # noqa: BLE001
+        r = {"erreur": erreur_courte(e)}
+    with open(d["sortie"], "w", encoding="utf-8") as f:
+        json.dump(r, f)
+        f.flush()
+    os._exit(0)  # sans attendre la fermeture du pilote
+
+
+def tester(chemin_pt, taille, progres=None, emettre=None, forcer=False, arret=None):
     """Mesure chaque puce avec chaque précision. Renvoie [{puce, precision, ms, ips, erreur}] (gardé sur le disque)."""
+    with _VERROU_TEST:
+        return _tester(chemin_pt, taille, progres, emettre, forcer, arret)
+
+
+def _tester(chemin_pt, taille, progres, emettre, forcer, arret):
+    if progres:
+        progres("recherche des puces")
     liste = puces()
     base = os.path.splitext(os.path.basename(chemin_pt))[0].lower()
     cle = _signature(liste, base, taille)
@@ -411,19 +490,21 @@ def tester(chemin_pt, taille, progres=None, emettre=None, forcer=False):
         try:
             fichiers = fichiers_modele(chemin_pt, taille, emettre, onnx=p["moteur"] == "onnx")
         except Exception as e:  # noqa: BLE001
-            lignes.append({"puce": p, "precision": "-", "ms": 0, "ips": 0, "erreur": str(e)[:160]})
+            lignes.append({"puce": p, "precision": "-", "ms": 0, "ips": 0, "erreur": erreur_courte(e)})
             continue
         for precision, fichier in fichiers.items():
             if progres:
-                progres(f"{court(p['nom'])} · {precision}…")
+                progres(f"{court(p['nom'])} · {precision}")
             ligne = {"puce": p, "precision": precision, "fichier": fichier, "ms": 0, "ips": 0}
             try:
-                v = Voie(p, fichier, precision, taille)
-                ms, ips = v.mesurer()
-                ligne.update(ms=round(ms, 1), ips=round(ips, 1), places=v.places)
-                del v
+                ligne.update(_mesurer_a_part(p, fichier, precision, taille, arret))
+            except InterruptedError:
+                raise
             except Exception as e:  # noqa: BLE001
-                ligne["erreur"] = str(e)[:160]
+                ligne["erreur"] = erreur_courte(e)
+                if isinstance(e, TimeoutError):  # l'autre précision serait aussi longue : puce suivante
+                    lignes.append(ligne)
+                    break
             lignes.append(ligne)
     _garder_mesures(cle, lignes)
     return lignes
@@ -446,29 +527,58 @@ def retenir(lignes):
     return sorted(choix, key=lambda x: -x["ips"])
 
 
-def obtenir(chemin_pt, taille, emettre=None):
-    """Moteur partagé pour ce modèle (mesure le PC la première fois : 10 à 60 s)."""
+class Demande:
+    """Boost demandé par une ou plusieurs caméras : préparé en arrière-plan, `pret` est levé quand c'est fini."""
+
+    def __init__(self):
+        self.pret = threading.Event()
+        self.moteur = self.erreur = None
+
+
+def demander(chemin_pt, taille, emettre=None):
+    """Renvoie tout de suite une Demande, partagée par les caméras qui utilisent ce modèle."""
     cle = (os.path.abspath(chemin_pt), int(taille))
     with _LOCK:
-        if cle in _MOTEURS:
-            return _MOTEURS[cle]
-        connues = _lire_mesures()
-        if emettre and not connues:
-            emettre("Boost matériel : mesure des puces de ce PC (une seule fois, moins d'une minute)…", "info")
-        voies = []
-        for x in retenir(tester(chemin_pt, int(taille), emettre=emettre)):
-            try:
-                v = Voie(x["puce"], x["fichier"], x["precision"], int(taille))
-                v.ms = float(x["ms"])
-                voies.append(v)
-            except Exception as e:  # noqa: BLE001
-                if emettre:
-                    emettre(f"{court(x['puce']['nom'])} écartée du boost : {str(e)[:120]}", "erreur")
-        if not voies:
-            raise RuntimeError("aucune puce ne sait lancer ce modèle avec le boost")
-        cv2.setNumThreads(1)  # un fil par caméra : un tiers de calcul en moins pour les images et les vidéos
-        _MOTEURS[cle] = MoteurBoost(voies, emettre)
-        return _MOTEURS[cle]
+        d = _DEMANDES.get(cle)
+        if d is not None and not (d.pret.is_set() and d.moteur is None):  # un échec passé est retenté
+            return d
+        d = _DEMANDES[cle] = Demande()
+
+    def preparer():
+        try:
+            d.moteur = _construire(chemin_pt, int(taille), emettre)
+        except Exception as e:  # noqa: BLE001
+            d.erreur = e
+        d.pret.set()
+    threading.Thread(target=preparer, daemon=True, name="flux-boost").start()
+    return d
+
+
+def oublier():
+    """Après une nouvelle mesure : les prochaines caméras lancées reprennent les choix à jour."""
+    with _LOCK:
+        for cle in [c for c, d in _DEMANDES.items() if d.pret.is_set()]:
+            del _DEMANDES[cle]
+
+
+def _construire(chemin_pt, taille, emettre):
+    if emettre and not _lire_mesures():
+        emettre("Boost matériel : mesure des puces de ce PC (une seule fois). Les caméras marchent pendant ce temps.",
+                "info")
+    voies = []
+    for x in retenir(tester(chemin_pt, taille, emettre=emettre)):
+        try:
+            v = Voie(x["puce"], x["fichier"], x["precision"], taille)
+            v.calculer(np.zeros((taille, taille, 3), np.uint8))  # première image, toujours lente, hors des caméras
+            v.ms = float(x["ms"])
+            voies.append(v)
+        except Exception as e:  # noqa: BLE001
+            if emettre:
+                emettre(f"{court(x['puce']['nom'])} écartée du boost : {erreur_courte(e)}", "erreur")
+    if not voies:
+        raise RuntimeError("aucune puce ne sait lancer ce modèle avec le boost")
+    cv2.setNumThreads(1)  # un fil par caméra : un tiers de calcul en moins pour les images et les vidéos
+    return MoteurBoost(voies, emettre)
 
 
 def cameras_estimees(lignes, analyses_par_s=6.0):
@@ -477,3 +587,7 @@ def cameras_estimees(lignes, analyses_par_s=6.0):
     accel = [x["ips"] for x in choix if x["puce"]["genre"] != "cpu"]
     total = sum(accel) if accel else sum(x["ips"] for x in choix)
     return int(total * 0.6 / analyses_par_s)
+
+
+if __name__ == "__main__":
+    _programme_mesure(sys.argv[1])
